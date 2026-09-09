@@ -79,6 +79,15 @@ const lastSeq = (id) => { const m = readMailbox(id); return m.length ? m[m.lengt
 const appendMail = (id, msg) => appendFileSync(mailboxPath(id), JSON.stringify(msg) + "\n");
 const sendTo = (socket, obj) => { try { if (socket && !socket.destroyed) socket.write(JSON.stringify(obj) + "\n"); } catch {} };
 
+// Session ids arrive on the wire from any local client and become both an
+// object key (registry[id]) and a filename component (mailboxPath). Never
+// trust them un-sanitized: reject anything that could escape MAIL_DIR via a
+// path separator, or that could pollute Object.prototype as a bare key.
+const SAFE_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const RESERVED_IDS = new Set(["__proto__", "constructor", "prototype"]);
+const isValidSessionId = (id) =>
+  typeof id === "string" && SAFE_SESSION_ID.test(id) && !RESERVED_IDS.has(id);
+
 // --- server ---------------------------------------------------------------
 const server = createServer((socket) => {
   let sessionId = null;
@@ -89,6 +98,10 @@ const server = createServer((socket) => {
     switch (frame?.type) {
       case "register": {
         const id = frame.sessionId;
+        if (!isValidSessionId(id)) {
+          log(`register rejected: unsafe sessionId ${JSON.stringify(frame.sessionId)}`);
+          return sendTo(socket, { type: "error", op: "register", message: "invalid sessionId", reqId: frame.reqId });
+        }
         if (sessionId && sessionId !== id) {
           // session switched on this socket: retire the old registration
           clients.delete(sessionId);
