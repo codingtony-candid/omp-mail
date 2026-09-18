@@ -42,7 +42,7 @@ export function fakeCtx({ sessionId, cwd = "/tmp/demo-repo" }) {
   return { ctx, notices, dispose };
 }
 
-export async function bootExtension({ sessionId, cwd, sessionName }) {
+export async function bootExtension({ sessionId, cwd, sessionName, timeout = 3000 }) {
   const mod = await import("../omp-mail.ts");
   const { pi, handlers, tools, commands, userMessages } = fakePi({ sessionName });
   mod.default(pi);
@@ -51,8 +51,7 @@ export async function bootExtension({ sessionId, cwd, sessionName }) {
   const mail = commands.get("mail");
   const run = async (args) => { await mail.handler(args, ctx); return notices.at(-1)?.text ?? ""; };
   // Registered once whoami reports a real slug.
-  await waitFor(async () => !(await run("whoami")).includes("(pending)"));
-  notices.length = 0;
+  await waitFor(async () => !(await run("whoami")).includes("(pending)"), { timeout });
   const shutdown = () => { handlers.get("session_shutdown")?.(); dispose(); };
   return { pi, ctx, notices, userMessages, tools, handlers, run, shutdown };
 }

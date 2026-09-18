@@ -5,7 +5,7 @@
 //         serve | connect | disconnect | peers | revoke | rotate   (federation)
 import { createServer, connect as netConnect } from "node:net";
 import {
-  appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync,
+  appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -29,7 +29,10 @@ function log(msg) {
 
 let registry = {};
 try { registry = existsSync(REGISTRY) ? JSON.parse(readFileSync(REGISTRY, "utf8")) : {}; } catch { registry = {}; }
-const saveRegistry = () => { try { writeFileSync(REGISTRY, JSON.stringify(registry, null, 2)); } catch {} };
+// Atomic: readers (other daemons at boot, tooling, tests) never see a torn file.
+const saveRegistry = () => {
+  try { writeFileSync(REGISTRY + ".tmp", JSON.stringify(registry, null, 2)); renameSync(REGISTRY + ".tmp", REGISTRY); } catch {}
+};
 
 // Migrate pre-0.2 entries: {name: <session title>, aliases: [...]} becomes
 // {name: <user-chosen name | null>, title: <session title>}.

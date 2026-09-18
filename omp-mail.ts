@@ -298,7 +298,21 @@ export default function ompMail(pi: ExtensionAPI) {
     if (Object.keys(local).length) sendFrame({ type: "intro", intro: local });
   }
 
+  // A pre-0.2 daemon left running across an upgrade answers `register` without
+  // a `name` field. It cannot speak name/intro/federation frames, so replace
+  // it: the pid file is written by the daemon itself under our OMP_MAIL_HOME.
+  // Its exit closes our socket → connectLoop → ensureDaemon respawns from disk.
+  function replaceStaleDaemon() {
+    let pid = 0;
+    try { pid = Number(readFileSync(join(OMP_MAIL_HOME, "mail-daemon.pid"), "utf8")) || 0; } catch {}
+    if (pid && pid !== process.pid) { try { process.kill(pid, "SIGTERM"); } catch {} }
+    lastSpawn = 0; // lift the respawn throttle for the reconnect that follows
+    log(`outdated daemon (pid ${pid}) replaced`);
+    ctxRef?.ui.notify("omp-mail: restarted outdated mail daemon", "info");
+  }
+
   function onRegistered(f: Frame) {
+    if (!("name" in f)) return replaceStaleDaemon();
     slug = f.slug ?? slug;
     name = f.name ?? null;
     if (f.intro?.purpose) intro.purpose = f.intro.purpose;

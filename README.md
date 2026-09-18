@@ -139,6 +139,7 @@ isolated temp home.
 
 ```
 /mail arthur quick-check all good   # send: <to> <subject> <body…>
+/mail send arthur quick-check ok    # same, explicit (when <to> collides with a subcommand)
 /mail name ford                     # pin this session's address
 /mail name -                        # clear it (address falls back to the slug)
 /mail name                          # show current name + address
