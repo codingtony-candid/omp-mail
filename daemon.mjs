@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // omp-mail daemon — singleton inter-session mailbox for omp.
 // Newline-delimited JSON over Unix socket ~/.omp/mail-daemon.sock
-// Frames: register | meta | alias | send | list | inbox
+// Frames: register | meta | name | send | list | inbox | unregister
 import { createServer, connect as netConnect } from "node:net";
 import {
   appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync,
@@ -29,9 +29,27 @@ let registry = {};
 try { registry = existsSync(REGISTRY) ? JSON.parse(readFileSync(REGISTRY, "utf8")) : {}; } catch { registry = {}; }
 const saveRegistry = () => { try { writeFileSync(REGISTRY, JSON.stringify(registry, null, 2)); } catch {} };
 
+// Migrate pre-0.2 entries: {name: <session title>, aliases: [...]} becomes
+// {name: <user-chosen name | null>, title: <session title>}.
+{
+  let migrated = false;
+  for (const [id, e] of Object.entries(registry)) {
+    if (Array.isArray(e.aliases) || e.title === undefined) {
+      e.title = e.title ?? e.name ?? id;
+      e.name = e.aliases?.[0] ?? null;
+      delete e.aliases;
+      migrated = true;
+    }
+  }
+  if (migrated) saveRegistry();
+}
+
 const clients = new Map(); // sessionId -> socket
 
 // --- naming ---------------------------------------------------------------
+// User-chosen names share Herdr's agent-name grammar so they mirror 1:1.
+const NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+
 const slugify = (s) =>
   String(s ?? "")
     .toLowerCase()
@@ -45,26 +63,33 @@ function uniqueSlug(want, forId) {
   const base = slugify(want) || "session";
   let slug = base;
   let n = 2;
-  const taken = Object.entries(registry)
-    .filter(([id]) => id !== forId)
-    .map(([, a]) => a.slug)
-    .filter(Boolean);
-  while (taken.includes(slug)) slug = `${base}-${n++}`;
+  const taken = new Set();
+  for (const [id, a] of Object.entries(registry)) {
+    if (id === forId) continue;
+    if (a.slug) taken.add(a.slug);
+    if (a.name) taken.add(a.name);
+  }
+  while (taken.has(slug)) slug = `${base}-${n++}`;
   return slug;
 }
 
-function resolveTarget(to) {
-  if (to === "all") return Object.keys(registry);
+// Precedence: name → slug → exact session id → unique id prefix (≥6 chars).
+// "all" is every registered session except the sender.
+function resolveTarget(to, senderId) {
+  if (typeof to !== "string" || !to) return null;
+  if (to === "all") return Object.keys(registry).filter((id) => id !== senderId);
+  const entries = Object.entries(registry);
+  for (const [id, a] of entries) if (a.name === to) return [id];
+  for (const [id, a] of entries) if (a.slug === to) return [id];
   if (registry[to]) return [to];
-  for (const [id, a] of Object.entries(registry)) {
-    if (a.slug === to || (a.aliases ?? []).includes(to)) return [id];
-  }
   if (to.length >= 6) {
     const ids = Object.keys(registry).filter((id) => id.startsWith(to));
     if (ids.length === 1) return ids;
   }
   return null;
 }
+
+const addrOf = (a) => a?.name ?? a?.slug;
 
 // --- mailboxes ------------------------------------------------------------
 const mailboxPath = (id) => join(MAIL_DIR, `${id}.jsonl`);
@@ -112,10 +137,11 @@ const server = createServer((socket) => {
         if (prev && prev !== socket) { try { prev.destroy(); } catch {} }
         clients.set(id, socket);
         const existing = registry[id] ?? {};
+        const title = frame.title ?? existing.title ?? id;
         registry[id] = {
-          name: frame.name ?? existing.name ?? id,
-          slug: existing.slug || uniqueSlug(frame.name || existing.name, id),
-          aliases: existing.aliases ?? [],
+          name: existing.name ?? null,
+          title,
+          slug: existing.slug || uniqueSlug(title, id),
           cwd: frame.cwd ?? existing.cwd ?? "",
           pid: frame.pid ?? existing.pid ?? 0,
           lastSeen: Date.now(),
@@ -123,56 +149,67 @@ const server = createServer((socket) => {
           cursor: existing.cursor ?? 0,
         };
         saveRegistry();
-        log(`register ${id} slug=${registry[id].slug} name=${registry[id].name} pid=${registry[id].pid}`);
+        log(`register ${id} addr=${addrOf(registry[id])} title=${JSON.stringify(title)} pid=${registry[id].pid}`);
         // Replay undelivered mail
         const msgs = readMailbox(id).filter((m) => m.seq > registry[id].cursor);
         for (const m of msgs) sendTo(socket, { type: "mail", ...m });
         const max = msgs.reduce((a, m) => Math.max(a, m.seq), 0);
         registry[id].cursor = max;
         saveRegistry();
-        sendTo(socket, { type: "ok", op: "register", sessionId: id, slug: registry[id].slug, reqId: frame.reqId });
+        sendTo(socket, {
+          type: "ok", op: "register", sessionId: id,
+          slug: registry[id].slug, name: registry[id].name, reqId: frame.reqId,
+        });
+        break;
+      }
+      case "unregister": {
+        if (sessionId && registry[sessionId]) {
+          registry[sessionId].alive = false;
+          registry[sessionId].lastSeen = Date.now();
+          saveRegistry();
+        }
         break;
       }
       case "meta": {
         if (!sessionId) return sendTo(socket, { type: "error", op: "meta", message: "not registered", reqId: frame.reqId });
         const a = registry[sessionId];
         if (!a) return sendTo(socket, { type: "error", op: "meta", message: "unknown session", reqId: frame.reqId });
-        if (frame.name && frame.name !== a.name) {
-          a.name = frame.name; // display name tracks the session title
+        if (frame.title && frame.title !== a.title) {
+          a.title = frame.title; // display title tracks the session title
           // slug is a stable address — never re-rolled on title changes
           saveRegistry();
-          log(`meta ${sessionId} name=${a.name} slug=${a.slug}`);
+          log(`meta ${sessionId} title=${JSON.stringify(a.title)} slug=${a.slug}`);
         }
         sendTo(socket, { type: "ok", op: "meta", sessionId, slug: a.slug, reqId: frame.reqId });
         break;
       }
-      case "alias": {
-        if (!sessionId) return sendTo(socket, { type: "error", op: "alias", message: "not registered", reqId: frame.reqId });
+      case "name": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "name", message: "not registered", reqId: frame.reqId });
         const a = registry[sessionId];
-        if (!a) return sendTo(socket, { type: "error", op: "alias", message: "unknown session", reqId: frame.reqId });
-        const want = slugify(frame.name);
-        if (frame.set && !want) return sendTo(socket, { type: "error", op: "alias", message: "alias must be slug-like", reqId: frame.reqId });
-        if (frame.set) {
-          // no cross-session alias theft
+        if (!a) return sendTo(socket, { type: "error", op: "name", message: "unknown session", reqId: frame.reqId });
+        const want = frame.name == null || frame.name === "" ? null : String(frame.name);
+        if (want !== null) {
+          if (!NAME_RE.test(want)) {
+            return sendTo(socket, { type: "error", op: "name", message: "name must match [a-z][a-z0-9_-]{0,31}", reqId: frame.reqId });
+          }
           for (const [id, other] of Object.entries(registry)) {
-            if (id !== sessionId && ((other.aliases ?? []).includes(want) || other.slug === want)) {
-              return sendTo(socket, { type: "error", op: "alias", message: `alias taken by ${id}`, reqId: frame.reqId });
+            if (id !== sessionId && (other.name === want || other.slug === want)) {
+              return sendTo(socket, { type: "error", op: "name", message: `name taken by ${addrOf(other)}`, reqId: frame.reqId });
             }
           }
-          a.aliases = [want, ...(a.aliases ?? []).filter((x) => x !== want)].slice(0, 5);
-        } else {
-          a.aliases = (a.aliases ?? []).filter((x) => x !== want);
         }
+        a.name = want;
         saveRegistry();
-        log(`alias ${sessionId} ${frame.set ? "+" : "-"}${want}`);
-        sendTo(socket, { type: "ok", op: "alias", sessionId, aliases: a.aliases, reqId: frame.reqId });
+        log(`name ${sessionId} ${want === null ? "cleared" : `= ${want}`}`);
+        sendTo(socket, { type: "ok", op: "name", sessionId, name: want, reqId: frame.reqId });
         break;
       }
       case "send": {
         if (!sessionId) return sendTo(socket, { type: "error", op: "send", message: "not registered", reqId: frame.reqId });
-        const targets = resolveTarget(frame.to);
+        const targets = resolveTarget(frame.to, sessionId);
         if (!targets || !targets.length) {
-          return sendTo(socket, { type: "error", op: "send", message: `unknown recipient: ${frame.to}`, reqId: frame.reqId });
+          const message = frame.to === "all" ? "no other sessions registered" : `unknown recipient: ${frame.to}`;
+          return sendTo(socket, { type: "error", op: "send", message, reqId: frame.reqId });
         }
         if (targets.length === 1 && targets[0] === sessionId) {
           return sendTo(socket, {
@@ -181,11 +218,12 @@ const server = createServer((socket) => {
             reqId: frame.reqId,
           });
         }
+        const me = registry[sessionId];
         const base = {
           id: `${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`,
           from: sessionId,
-          fromName: registry[sessionId]?.name ?? sessionId,
-          fromSlug: registry[sessionId]?.slug,
+          fromAddr: addrOf(me) ?? sessionId,
+          fromTitle: me?.title ?? "",
           subject: frame.subject ?? "",
           body: frame.body ?? "",
           ts: Date.now(),
@@ -205,7 +243,10 @@ const server = createServer((socket) => {
       case "list": {
         if (!sessionId) return sendTo(socket, { type: "error", op: "list", message: "not registered", reqId: frame.reqId });
         const agents = Object.entries(registry)
-          .map(([id, a]) => ({ sessionId: id, ...a }))
+          .map(([sessionId, a]) => ({
+            sessionId, name: a.name ?? null, slug: a.slug, title: a.title,
+            cwd: a.cwd, pid: a.pid, lastSeen: a.lastSeen, alive: a.alive,
+          }))
           .sort((a, b) => b.lastSeen - a.lastSeen);
         sendTo(socket, { type: "agents", agents, reqId: frame.reqId });
         break;

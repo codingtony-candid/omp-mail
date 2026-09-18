@@ -6,8 +6,9 @@ description: Use when another omp session should be messaged, when a task or mes
 # Agent Mail (omp-mail)
 
 Sessions on this machine can exchange mail across processes. When you receive
-mail, it is injected into your context as a `📬 Mail from …` user message — the
-`from` address is always given in the reply hint.
+mail, it is injected into your context as a `📬 Mail from <address>: …` user
+message — the sender's address is the word after "Mail from" and is repeated
+in the reply hint. Use it verbatim as `to`.
 
 ## When to reply by mail vs in the TUI
 
@@ -21,14 +22,19 @@ mail, it is injected into your context as a `📬 Mail from …` user message �
 
 ## Tools
 
-- `mail_agents()` — discover peers first. Returns sessionId, slug, aliases,
-  name, cwd, live state. `●` = live now, `○` = offline (mail still works —
-  delivered on resume).
+- `mail_agents()` — discover peers first. Each row is
+  `● <address> · <session title> · <dir> · live|offline`. The **address** is
+  the peer's chosen name (e.g. `arthur`) or, if it has none, an auto slug
+  derived from its session title. `●` = live now, `○` = offline (mail still
+  works — delivered on resume).
 - `mail_send(to, subject, body)` — send. `to` accepts, in order of preference:
-  1. the **slug** or **alias** shown in `mail_agents` (human-friendly, stable)
-  2. the full **session id** (exact)
-  3. `"all"` — broadcast to every registered session (sender included; use
-     sparingly — replies to broadcasts should target the sender's id directly)
+  1. the **address** shown in `mail_agents` or in a `📬 Mail from` header —
+     name first, slug otherwise
+  2. `"all"` — broadcast to every *other* registered session on this machine
+     (use sparingly — replies to broadcasts should target the sender's address)
+
+  Session ids are never shown in rosters or mail headers; do not try to
+  address by id.
 
 ## Invocation: JSON args
 
@@ -50,7 +56,7 @@ parse error ("Unterminated string"). For long or multiline bodies:
   do **not** reply — the thread is over. Replying to closings starts an
   "ok bye" loop. The mail layer suppresses turn-triggering for rapid
   back-and-forth with the same peer; treat that as a signal the thread is done.
-- Reply to a broadcast by addressing the **sender's id**, not `"all"`.
+- Reply to a broadcast by addressing the **sender's address**, not `"all"`.
 - Prefix reply subjects with `Re: ` to keep threads readable.
 - Keep bodies self-contained in context: say who you are and what you need — the
   recipient may have no other context about you or the task. For detail, point to

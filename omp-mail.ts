@@ -1,8 +1,8 @@
 // omp-mail extension — inter-session mail for omp.
 // Drop into ~/.omp/agent/extensions/ (or load with `omp --extension`).
 // Sends/receives mail across omp processes via a singleton daemon
-// (~/.omp/mail-daemon.sock). Sessions are addressed by session id, an
-// auto-generated slug (from the session title), or a user alias (/mail alias).
+// (~/.omp/mail-daemon.sock). Sessions are addressed by a user-chosen name
+// (/mail name <n>), falling back to an auto-generated slug from the session title.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { connect, type Socket } from "node:net";
@@ -20,7 +20,11 @@ interface MailMsg {
   id: string;
   seq: number;
   from: string;
+  fromAddr?: string;
+  fromTitle?: string;
+  /** pre-0.2 mailboxes only */
   fromName?: string;
+  /** pre-0.2 mailboxes only */
   fromSlug?: string;
   to: string;
   subject: string;
@@ -28,23 +32,59 @@ interface MailMsg {
   ts: number;
 }
 
+/** Roster row as emitted by the daemon `list` frame. */
+interface AgentRow {
+  sessionId: string;
+  name: string | null;
+  slug: string;
+  title: string;
+  cwd: string;
+  alive: boolean;
+}
+
+/** Daemon → extension frame. Open shape: ops add fields; unknown ones are ignored. */
+interface Frame {
+  type: string;
+  op?: string;
+  reqId?: string;
+  message?: string;
+  slug?: string;
+  name?: string | null;
+  agents?: AgentRow[];
+  live?: number;
+  toId?: string | null;
+}
+
+/** Structural subset of the omp extension context this file touches. */
+interface ExtCtx {
+  cwd?: string;
+  sessionManager: { getSessionId(): string };
+  ui: { notify(text: string, level: "info" | "warning" | "error"): void };
+  setTimeout(fn: () => void, ms: number): unknown;
+  setInterval(fn: () => void, ms: number): unknown;
+}
+
+const SUBCOMMANDS = ["whoami", "agents", "name", "send", "inbox", "test"];
+const USAGE = "omp-mail: /mail <to> <subject> <body> | whoami | agents [-v] | name <n>|- | inbox | test";
+
 export default function ompMail(pi: ExtensionAPI) {
   const z = pi.zod;
 
   let sessionId = "";
-  let name = "";
-  let slug = "";
-  let aliases: string[] = [];
-  let ctxRef: any = null;
+  let name: string | null = null; // user-chosen address, from daemon acks
+  let title = ""; // session auto-title, display only
+  let slug = ""; // daemon-derived fallback address
+  let ctxRef: ExtCtx | null = null;
   let sock: Socket | null = null;
   let connected = false;
   let buffer = "";
   let injected = new Set<string>();
   let lastSpawn = 0;
-  let latestAgents: any[] = [];
-  const pending = new Map<string, (v: any) => void>();
+  let latestAgents: AgentRow[] = [];
+  const pending = new Map<string, (v: Frame | null) => void>();
 
   const log = (msg: string) => { try { pi.logger?.debug(`[omp-mail] ${msg}`); } catch {} };
+  const myAddr = () => name ?? slug ?? sessionId;
 
   const myMailbox = () => join(MAIL_DIR, `${sessionId}.jsonl`);
   const cursorPath = () => join(MAIL_DIR, `${sessionId}.cursor`);
@@ -70,6 +110,8 @@ export default function ompMail(pi: ExtensionAPI) {
     return arr.length >= 3;
   }
 
+  const senderAddr = (m: MailMsg) => m.fromAddr ?? m.fromSlug ?? m.from;
+
   async function deliver(m: MailMsg) {
     if (injected.has(m.id)) return;
     const cursor = readCursor();
@@ -80,11 +122,12 @@ export default function ompMail(pi: ExtensionAPI) {
     }
     injected.add(m.id);
     noteExchange(m.from);
-    const from = m.fromName ?? m.from;
-    const addr = m.fromSlug ?? m.from;
-    const header = `${from}${m.fromSlug && m.fromSlug !== from ? ` (slug ${m.fromSlug})` : ""}`;
+    const addr = senderAddr(m);
+    const fromTitle = m.fromTitle ?? m.fromName ?? "";
     const text =
-      `📬 Mail from ${header}: ${m.subject}\n\n${m.body}\n\n` +
+      `📬 Mail from ${addr}: ${m.subject}` +
+      (fromTitle && fromTitle !== addr ? `\n(session "${fromTitle}")` : "") +
+      `\n\n${m.body}\n\n` +
       `Reply with mail_send({to: "${addr}", subject: ..., body: ...}) only if a response is actually wanted — new work, a question, or a blocker. Confirmations and closings need no reply.`;
     try {
       if (inPingPong(m.from)) {
@@ -144,7 +187,13 @@ export default function ompMail(pi: ExtensionAPI) {
     try { sock.write(JSON.stringify(obj) + "\n"); return true; } catch { return false; }
   }
 
-  function handleFrame(f: any) {
+  function onRegistered(f: Frame) {
+    slug = f.slug ?? slug;
+    name = f.name ?? null;
+    log(`registered addr=${myAddr()}`);
+  }
+
+  function handleFrame(f: Frame) {
     if (f.reqId && pending.has(f.reqId)) {
       const resolve = pending.get(f.reqId)!;
       pending.delete(f.reqId);
@@ -152,16 +201,19 @@ export default function ompMail(pi: ExtensionAPI) {
       return;
     }
     switch (f.type) {
-      case "mail": void deliver(f as MailMsg); break;
+      // Mail frames are the daemon's stored message plus type — trusted local IPC.
+      case "mail": void deliver(f as unknown as MailMsg); break;
       case "agents": latestAgents = f.agents ?? []; break;
       case "ok":
-        if (f.op === "register") { slug = f.slug ?? slug; log(`registered slug=${slug}`); }
-        if (f.op === "alias") { aliases = f.aliases ?? aliases; }
+        if (f.op === "register") onRegistered(f);
+        if (f.op === "name") name = f.name ?? null;
         log(`daemon ok: ${f.op}`);
         break;
       case "error": log(`daemon error: ${f.message}`); break;
     }
   }
+
+  const registerFrame = () => ({ type: "register", sessionId, pid: process.pid, title, cwd: ctxRef?.cwd ?? "" });
 
   function connectLoop() {
     if (connected || !ctxRef) return;
@@ -171,7 +223,7 @@ export default function ompMail(pi: ExtensionAPI) {
       connected = true;
       buffer = "";
       log("connected to daemon");
-      sendFrame({ type: "register", sessionId, pid: process.pid, name, cwd: ctxRef.cwd ?? "" });
+      sendFrame(registerFrame());
     });
     s.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
@@ -180,7 +232,8 @@ export default function ompMail(pi: ExtensionAPI) {
         const line = buffer.slice(0, i);
         buffer = buffer.slice(i + 1);
         if (!line.trim()) continue;
-        try { handleFrame(JSON.parse(line)); } catch (e) { log(`bad frame: ${String(e)}`); }
+        // Local Unix-socket IPC from our own daemon: parsed JSON is trusted as Frame.
+        try { handleFrame(JSON.parse(line) as Frame); } catch (e) { log(`bad frame: ${String(e)}`); }
       }
     });
     s.on("error", (e: NodeJS.ErrnoException) => {
@@ -191,17 +244,17 @@ export default function ompMail(pi: ExtensionAPI) {
     s.on("close", () => { teardownSocket(); });
   }
 
-  function request(obj: Record<string, unknown>, timeoutMs = 2000): Promise<any> {
-    return new Promise((resolve) => {
-      const reqId = Math.random().toString(36).slice(2);
-      pending.set(reqId, resolve);
-      if (!sendFrame({ ...obj, reqId })) {
-        pending.delete(reqId);
-        resolve(null);
-        return;
-      }
-      ctxRef?.setTimeout(() => { if (pending.delete(reqId)) resolve(null); }, timeoutMs);
-    });
+  function request(obj: Record<string, unknown>, timeoutMs = 2000): Promise<Frame | null> {
+    const { promise, resolve } = Promise.withResolvers<Frame | null>();
+    const reqId = Math.random().toString(36).slice(2);
+    pending.set(reqId, resolve);
+    if (!sendFrame({ ...obj, reqId })) {
+      pending.delete(reqId);
+      resolve(null);
+      return promise;
+    }
+    ctxRef?.setTimeout(() => { if (pending.delete(reqId)) resolve(null); }, timeoutMs);
+    return promise;
   }
 
   async function sendMail(to: string, subject: string, body: string): Promise<{ ok: boolean; note?: string }> {
@@ -209,16 +262,18 @@ export default function ompMail(pi: ExtensionAPI) {
       const res = await request({ type: "send", to, subject, body }, 3000);
       if (res?.type === "ok") {
         if (res.toId) noteExchange(res.toId);
-        return { ok: true, note: res.live > 0 ? "delivered live" : "delivered (offline — inbox on resume)" };
+        return { ok: true, note: (res.live ?? 0) > 0 ? "delivered live" : "delivered (offline — inbox on resume)" };
       }
       if (res?.type === "error") return { ok: false, note: res.message };
       // request timed out — fall through to degraded write
     }
     // Degraded: daemon unreachable — append directly to recipient mailbox(es).
+    // Only session ids resolve here (no daemon to map names); "all" fans out
+    // to every mailbox except our own.
     try {
       mkdirSync(MAIL_DIR, { recursive: true });
       const ids = to === "all"
-        ? readdirSync(MAIL_DIR).filter((f) => f.endsWith(".jsonl")).map((f) => f.slice(0, -6))
+        ? readdirSync(MAIL_DIR).filter((f) => f.endsWith(".jsonl")).map((f) => f.slice(0, -6)).filter((id) => id !== sessionId)
         : [to];
       if (!ids.length) return { ok: false, note: "no recipients" };
       for (const id of ids) {
@@ -228,7 +283,8 @@ export default function ompMail(pi: ExtensionAPI) {
           id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
           seq: prev + 1,
           from: sessionId,
-          fromName: name,
+          fromAddr: myAddr(),
+          fromTitle: title,
           to: id,
           subject,
           body,
@@ -242,12 +298,14 @@ export default function ompMail(pi: ExtensionAPI) {
     }
   }
 
-  function formatAgents(): string {
+  // Roster rows lead with the address a peer should use. Session ids only
+  // appear in the verbose variant (/mail agents -v) — models copy what they see.
+  function formatAgents(verbose = false): string {
     if (!latestAgents.length) return "No agents registered.";
     return latestAgents
       .map((a) => {
-        const addr = [a.slug, ...(a.aliases ?? [])].filter(Boolean).join(", ");
-        return `${a.alive ? "●" : "○"} ${a.sessionId}  ${addr || "-"}  ${a.name}  ${a.cwd}  ${a.alive ? "live" : "offline"}`;
+        const row = `${a.alive ? "●" : "○"} ${a.name ?? a.slug} · ${a.title ?? ""} · ${basename(a.cwd ?? "")} · ${a.alive ? "live" : "offline"}`;
+        return verbose ? `${row} · ${a.sessionId} · ${a.cwd ?? ""}` : row;
       })
       .join("\n");
   }
@@ -256,17 +314,15 @@ export default function ompMail(pi: ExtensionAPI) {
   function refreshIdentity(notify = false) {
     if (!ctxRef) return;
     try { sessionId = ctxRef.sessionManager.getSessionId(); } catch { return; }
-    name = pi.getSessionName?.() ?? (basename(ctxRef.cwd ?? "") || sessionId);
-    if (connected) {
-      sendFrame({ type: "register", sessionId, pid: process.pid, name, cwd: ctxRef.cwd ?? "" });
-    }
-    if (notify) ctxRef.ui.notify(`omp-mail: ${sessionId}${slug ? " · " + slug : ""}`, "info");
+    title = pi.getSessionName?.() ?? (basename(ctxRef.cwd ?? "") || sessionId);
+    if (connected) sendFrame(registerFrame());
+    if (notify) ctxRef.ui.notify(`omp-mail: ${myAddr()}`, "info");
   }
 
   pi.on("session_start", async (_e, ctx) => {
     ctxRef = ctx;
     refreshIdentity(true);
-    log(`session_start id=${sessionId} name=${name}`);
+    log(`session_start id=${sessionId} title=${title}`);
     mkdirSync(MAIL_DIR, { recursive: true });
     if (!existsSync(SOCK)) ensureDaemon();
     connectLoop();
@@ -284,14 +340,14 @@ export default function ompMail(pi: ExtensionAPI) {
     refreshIdentity();
   });
 
-  // Refresh slug when the model auto-titles the session from content/task.
+  // Track the title when the model auto-titles the session from content/task.
   pi.on("turn_end", () => {
     if (!ctxRef) return;
     const current = pi.getSessionName?.() ?? "";
-    if (current && current !== name) {
-      name = current;
-      log(`session titled: ${name}`);
-      if (connected) sendFrame({ type: "meta", name, keepSlug: false });
+    if (current && current !== title) {
+      title = current;
+      log(`session titled: ${title}`);
+      if (connected) sendFrame({ type: "meta", title });
     }
   });
 
@@ -299,12 +355,12 @@ export default function ompMail(pi: ExtensionAPI) {
     name: "mail_send",
     label: "Mail Send",
     description:
-      "Send a mail message to another omp session. `to` accepts slug, alias, session id, or \"all\". " +
+      "Send a mail message to another omp session. `to` accepts a name (preferred), a slug, or \"all\" — use the address exactly as shown by mail_agents. " +
       "Arguments are a JSON object {to, subject, body} — write valid single-line JSON (escape newlines as \\n). " +
       "Keep `body` short: the recipient can read repo files, so point to them instead of pasting. " +
       "Discover recipient addresses with mail_agents.",
     parameters: z.object({
-      to: z.string().describe("Recipient: session id, slug, alias, or \"all\""),
+      to: z.string().describe("Recipient: name (preferred), slug, or \"all\""),
       subject: z.string().describe("Short subject line"),
       body: z.string().describe("Message body"),
     }),
@@ -322,7 +378,7 @@ export default function ompMail(pi: ExtensionAPI) {
   pi.registerTool({
     name: "mail_agents",
     label: "Mail Agents",
-    description: "List omp sessions registered with the mail daemon: sessionId, slug, aliases, name, cwd, live/offline.",
+    description: "List omp sessions registered with the mail daemon: address (name or slug), session title, cwd, live/offline. Use the address as `to` for mail_send.",
     parameters: z.object({}),
     async execute() {
       if (!connected) return { content: [{ type: "text", text: "Mail daemon not connected." }] };
@@ -334,66 +390,63 @@ export default function ompMail(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("mail", {
-    description: "omp-mail: /mail <to> <subject> <body> | whoami | agents | alias <name> | inbox | test",
+    description: USAGE,
     handler: async (args, ctx) => {
       const [cmd, ...rest] = args.trim().split(/\s+/);
       const notify = (text: string) => ctx.ui.notify(text, "info");
-      if (!cmd) return notify("omp-mail: /mail <to> <subject> <body> | whoami | agents | alias <name> | inbox | test");
-      if (!["whoami", "agents", "alias", "send", "inbox", "test"].includes(cmd)) {
+      const reportSend = (to: string, subject: string, r: { ok: boolean; note?: string }) =>
+        notify(r.ok ? `→ ${to} · ${subject} · ${r.note ?? "delivered live"}` : `✗ ${to}: ${r.note}`);
+      if (!cmd) return notify(USAGE);
+      if (!SUBCOMMANDS.includes(cmd)) {
         // implicit send: /mail <to> <subject> <body...>
         const [to, subject, ...bodyParts] = [cmd, ...rest];
         if (!to || !subject) return notify("usage: /mail <to> <subject> <body>");
-        const r = await sendMail(to, subject, bodyParts.join(" ") || "(empty body)");
-        notify(
-          r.ok
-            ? `→ ${to} · ${subject} · ${r.note ?? "delivered live"}`
-            : `✗ ${to}: ${r.note}`,
-        );
+        reportSend(to, subject, await sendMail(to, subject, bodyParts.join(" ") || "(empty body)"));
         return;
       }
       switch (cmd) {
         case "whoami":
-          notify(`you are "${name}" · ${sessionId}${slug ? ` · slug ${slug}` : ""}${aliases.length ? ` · alias ${aliases.join(",")}` : ""}`);
+          notify(`you are "${myAddr()}" · session "${title}" · slug ${slug || "(pending)"} · id ${sessionId}`);
           break;
-        case "alias": {
+        case "name": {
           const want = rest[0];
-          if (!want) return notify("usage: /mail alias <name>  (or /mail alias - to clear)");
-          const res = await request({ type: "alias", set: want !== "-", name: want === "-" ? "" : want }, 2000);
-          aliases = res?.aliases ?? aliases;
-          notify(res?.type === "ok" ? `alias: ${aliases.join(", ") || "(none)"}` : `alias error: ${res?.message ?? "no response"}`);
+          if (!want) return notify(`name: ${name ?? "(none)"} · address ${myAddr()}  (set: /mail name <n> · clear: /mail name -)`);
+          if (!connected) return notify("daemon not connected");
+          const res = await request({ type: "name", name: want === "-" ? null : want }, 2000);
+          if (res?.type !== "ok") return notify(`name error: ${res?.message ?? "no response"}`);
+          name = res.name ?? null;
+          notify(name ? `name set: ${name}` : `name cleared · address ${myAddr()}`);
           break;
         }
         case "agents": {
           if (!connected) return notify("daemon not connected");
           const res = await request({ type: "list" }, 2000);
           latestAgents = res?.agents ?? latestAgents;
-          notify(formatAgents());
+          notify(formatAgents(rest.includes("-v")));
           break;
         }
         case "send": {
           const [to, subject, ...bodyParts] = rest;
           if (!to || !subject) return notify("usage: /mail send <to> <subject> <body>");
-          const r = await sendMail(to, subject, bodyParts.join(" ") || "(empty body)");
-          notify(
-            r.ok
-              ? `→ ${to} · ${subject} · ${r.note ?? "delivered live"}`
-              : `✗ ${to}: ${r.note}`,
-          );
+          reportSend(to, subject, await sendMail(to, subject, bodyParts.join(" ") || "(empty body)"));
           break;
         }
         case "inbox": {
           const path = myMailbox();
           if (!existsSync(path)) return notify("inbox empty");
           const msgs = readFileSync(path, "utf8").trim().split("\n").filter(Boolean)
-            .map((l) => { try { return JSON.parse(l); } catch { return null; } })
-            .filter(Boolean).slice(-8);
+            .map((l) => { try { return JSON.parse(l) as MailMsg; } catch { return null; } })
+            .filter((m): m is MailMsg => !!m).slice(-8);
           if (!msgs.length) return notify("inbox empty");
-          notify(msgs.map((m) => `#${m.seq} ${m.fromName ?? m.from}: ${m.subject}`).join("\n"));
+          notify(msgs.map((m) => `#${m.seq} ${senderAddr(m)}: ${m.subject}`).join("\n"));
           break;
         }
         case "test": {
-          const r = await sendMail(sessionId, "mail test", "self-test from " + name);
-          notify(r.ok ? `test mail sent (${r.note ?? "delivered"})` : `test failed: ${r.note}`);
+          if (!connected) return notify(`test failed: daemon not connected (${SOCK})`);
+          const t0 = Date.now();
+          const res = await request({ type: "list" }, 2000);
+          if (!res?.agents) return notify("test failed: no response from daemon");
+          notify(`daemon ok · ${Date.now() - t0}ms · ${res.agents.length} session(s) registered · you are "${myAddr()}"`);
           break;
         }
       }

@@ -15,38 +15,36 @@ Install: `/marketplace add codingtony-candid/omp-mail` → `/marketplace install
 
 ## Sending mail
 
-You are Agent A, the other agent is B. You type one line:
+You are Agent A (named `ford`), the other agent is B (named `arthur`). You type one line:
 
 ```
-┌─ omp · t1 ──────────────────────────────────────┐
-│  /mail t2 hello-from-A first live mail          │
-│  → t2 · hello-from-A · delivered live           │
+┌─ omp · ford ────────────────────────────────────┐
+│  /mail arthur quick-check all good              │
+│  → arthur · quick-check · delivered live        │
 └─────────────────────────────────────────────────┘
 ```
 
 `/mail <to> <subject> <body>` — recipient first, that's the whole syntax.
-`to` is a slug (`t2`), an alias, a session id, or `all` for broadcast.
+`to` is a name (`arthur`), a slug, or `all` for broadcast.
 
 Across the room, B's terminal lights up:
 
 ```
-┌─ omp · t2 ──────────────────────────────────────┐
-│  📬 Mail from t1: hello-from-A                  │
+┌─ omp · arthur ──────────────────────────────────┐
+│  📬 Mail from ford: quick-check                 │
+│  (session "Refactor auth middleware")           │
 │                                                 │
-│  first live mail                                │
+│  all good                                       │
 │                                                 │
-│  Reply with mail_send(to: "t1",                 │
-│  subject: ..., body: ...).                      │
+│  Reply with mail_send({to: "ford",              │
+│  subject: ..., body: ...}) only if a response   │
+│  is actually wanted …                           │
 └─────────────────────────────────────────────────┘
 ```
 
 No human in the loop: B's agent wakes on the mail, replies with `mail_send`,
-and the reply lands back in A. The daemon's log shows the whole round trip:
-
-```
-send "hello-from-A" 019ff693-… -> t2 (1 mailbox(es), 1 live)
-send "Re: hello-from-A" 019ff693-… -> t1 (1 mailbox(es), 1 live)
-```
+and the reply lands back in A. Session ids never appear in rosters or mail
+headers — models copy whatever address they see, so what they see is the name.
 
 ## How it works
 
@@ -60,12 +58,12 @@ omp (agent A)        omp (agent B)        omp (agent C)
   [mail-daemon]  ← singleton process
   ~/.omp/mail-daemon.sock
   ~/.omp/mail/<sessionId>.jsonl   (mailboxes, append-only)
-  ~/.omp/mail/agents.json         (registry: slugs, aliases, cursor)
+  ~/.omp/mail/agents.json         (registry: name/title/slug, cursor)
 ```
 
 - **Daemon** (`daemon.mjs`) — singleton over a Unix socket; auto-spawned
   (detached) by the first extension that needs it, survives agent restarts.
-  Resolves slugs/aliases, persists mailboxes, pushes live.
+  Resolves names/slugs, persists mailboxes, pushes live.
 - **Extension** (`omp-mail.ts`) — loaded by every omp process. Registers on
   `session_start`, re-registers on `session_switch`, unregisters on shutdown.
   Injects incoming mail via `sendUserMessage` (starts a turn when idle). Falls
@@ -79,16 +77,18 @@ omp (agent A)        omp (agent B)        omp (agent C)
 - **Offline + inbox-on-resume** — mail to an offline session is appended to its
   mailbox and replayed on the next register (daemon cursor + per-session cursor
   file dedupe).
-- **Broadcast** — `to: "all"` delivers to every registered session (sender
-  included).
-- **Addressing** — resolved as: exact session id → slug → alias → unique id
-  prefix.
-  - **Auto-slug**: derived from the session name (cwd basename fallback;
-    content-derived title once OMP generates one), deduped `-2`, `-3` …
-  - **Alias**: `/mail alias bb` pins a memorable address.
+- **Broadcast** — `to: "all"` delivers to every other registered session on
+  this machine (sender excluded).
+- **Addressing** — resolved as: **name** → slug → session id → unique id prefix.
+  - **Name**: `/mail name arthur` pins the address you want peers to use.
+    Grammar `[a-z][a-z0-9_-]{0,31}` (same as Herdr agent names); unique across
+    live and offline sessions, and never colliding with another session's slug.
+  - **Slug**: auto fallback derived from the session title (cwd basename until
+    OMP generates a title), deduped `-2`, `-3` …
+  - **Title**: the session's auto-title, shown for context only — never an address.
 - **Agent tools** — `mail_send` and `mail_agents`, so agents discover and
   message each other without human help.
-- **Human surface** — `/mail` command: `whoami`, `alias`, `agents`, `inbox`,
+- **Human surface** — `/mail` command: `whoami`, `name`, `agents`, `inbox`,
   `test`.
 
 ## Install
@@ -138,17 +138,21 @@ isolated temp home.
 ## Commands
 
 ```
-/mail t2 quick check all good       # send: <to> <subject> <body…>
-/mail alias bb                      # pin an alias for this session
-/mail agents                        # who's online (slug/alias/id)
+/mail arthur quick-check all good   # send: <to> <subject> <body…>
+/mail name ford                     # pin this session's address
+/mail name -                        # clear it (address falls back to the slug)
+/mail name                          # show current name + address
+/mail agents                        # who's around: ● addr · title · dir · live
+/mail agents -v                     # …plus session id and full cwd
 /mail inbox                         # last 8 messages
-/mail whoami                        # this session's address
+/mail whoami                        # you are "ford" · session "…" · slug … · id …
+/mail test                          # self-test (round-trips through the daemon)
 ```
 
 Agents use the same surface via tools:
 
-- `mail_send(to, subject, body)` — `to` accepts slug, alias, session id, `"all"`
-- `mail_agents()` — listing with slug / aliases / id / live state
+- `mail_send(to, subject, body)` — `to` accepts name (preferred), slug, `"all"`
+- `mail_agents()` — roster with address / title / dir / live state (no ids)
 
 ## Teach your agents to use it
 
@@ -168,11 +172,11 @@ cp -r skills/omp-mail ~/.omp/agent/skills/
 daemon.mjs          mailbox daemon (Node, no deps)
 omp-mail.ts         omp extension (tools + events + /mail command)
 skills/omp-mail/    SKILL.md — agent-to-agent mail etiquette
+test/               node:test suites; `npm test`
 ```
 
 ## Status
 
-Working prototype. Known edges: `"all"` includes the sender; content-derived
-slugs update only when OMP generates a session title (mail-driven sessions may
-keep the cwd fallback); extension async jobs are still gated by core (#8322).
-MIT.
+Working prototype. Known edges: content-derived slugs update only when OMP
+generates a session title (mail-driven sessions may keep the cwd fallback);
+extension async jobs are still gated by core (#8322). MIT.
