@@ -142,8 +142,11 @@ isolated temp home.
 /mail name ford                     # pin this session's address
 /mail name -                        # clear it (address falls back to the slug)
 /mail name                          # show current name + address
-/mail agents                        # who's around: ● addr · title · dir · live
-/mail agents -v                     # …plus session id and full cwd
+/mail agents                        # who's around: ● addr · title · dir · repo@branch · live
+/mail agents -v                     # …plus session id, full cwd, purpose
+/mail purpose "qa scan of auth"     # one-line purpose peers see in agents -v and hello
+/mail purpose -                     # clear it
+/mail hello arthur                  # mail your intro card to one peer (or `all`)
 /mail inbox                         # last 8 messages
 /mail whoami                        # you are "ford" · session "…" · slug … · id …
 /mail test                          # self-test (round-trips through the daemon)
@@ -153,6 +156,24 @@ Agents use the same surface via tools:
 
 - `mail_send(to, subject, body)` — `to` accepts name (preferred), slug, `"all"`
 - `mail_agents()` — roster with address / title / dir / live state (no ids)
+
+## Introduce yourself
+
+Each session carries a small intro card so peers know who they are talking to:
+
+| Field | Source |
+| --- | --- |
+| `name` | your address (`/mail name`, slug fallback) |
+| `title` | the session's auto-title |
+| `repo` | `owner/repo` parsed from the `origin` remote; repo directory name if there is no remote |
+| `branch` | `git branch --show-current` (omitted when detached) |
+| `worktree` | worktree directory name, only for linked `git worktree`s |
+| `purpose` | free text from `/mail purpose "<text>"`, persisted by the daemon across restarts |
+
+`repo@branch` shows on every `/mail agents` row; `purpose` on `/mail agents -v`.
+`/mail hello <to|all>` sends the card as ordinary mail (subject
+`hello from <name>`) — nothing is auto-sent, so introduce yourself when it
+helps. Only identifiers travel: never absolute paths, hostnames, or user names.
 
 ## Herdr integration (optional)
 

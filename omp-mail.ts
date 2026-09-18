@@ -4,11 +4,11 @@
 // (~/.omp/mail-daemon.sock). Sessions are addressed by a user-chosen name
 // (/mail name <n>), falling back to an auto-generated slug from the session title.
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { connect, type Socket } from "node:net";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, basename } from "node:path";
+import { join, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const OMP_MAIL_HOME = process.env.OMP_MAIL_HOME ?? join(homedir(), ".omp");
@@ -32,6 +32,14 @@ interface MailMsg {
   ts: number;
 }
 
+/** Intro card: identifiers only, never filesystem locations. */
+interface Intro {
+  repo?: string;
+  branch?: string;
+  worktree?: string;
+  purpose?: string;
+}
+
 /** Roster row as emitted by the daemon `list` frame. */
 interface AgentRow {
   sessionId: string;
@@ -40,6 +48,7 @@ interface AgentRow {
   title: string;
   cwd: string;
   alive: boolean;
+  intro?: Intro;
 }
 
 /** Daemon → extension frame. Open shape: ops add fields; unknown ones are ignored. */
@@ -53,6 +62,7 @@ interface Frame {
   agents?: AgentRow[];
   live?: number;
   toId?: string | null;
+  intro?: Intro;
 }
 
 /** Structural subset of the omp extension context this file touches. */
@@ -64,8 +74,34 @@ interface ExtCtx {
   setInterval(fn: () => void, ms: number): unknown;
 }
 
-const SUBCOMMANDS = ["whoami", "agents", "name", "send", "inbox", "test"];
-const USAGE = "omp-mail: /mail <to> <subject> <body> | whoami | agents [-v] | name <n>|- | inbox | test";
+const SUBCOMMANDS = ["whoami", "agents", "name", "purpose", "hello", "send", "inbox", "test"];
+const USAGE = "omp-mail: /mail <to> <subject> <body> | whoami | agents [-v] | name <n>|- | purpose <text>|- | hello <to|all> | inbox | test";
+
+function git(cwd: string, args: string[]): Promise<string> {
+  const { promise, resolve: done } = Promise.withResolvers<string>();
+  execFile("git", args, { cwd, timeout: 1500 }, (err, stdout) => done(err ? "" : stdout.trim()));
+  return promise;
+}
+
+// Best-effort repo identity for the intro card. Every field is optional and
+// derived from identifiers (remote owner/repo, branch, worktree basename) —
+// absolute paths never leave the machine.
+async function gatherIntro(cwd: string): Promise<Intro> {
+  const intro: Intro = {};
+  const toplevel = await git(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!toplevel) return intro;
+  const origin = await git(cwd, ["remote", "get-url", "origin"]);
+  // git@host:owner/repo.git · https://host/owner/repo.git · ssh://git@host/owner/repo
+  const m = origin.match(/[:/]([^/:]+\/[^/]+?)(?:\.git)?\/?$/);
+  intro.repo = m ? m[1] : basename(toplevel);
+  const branch = await git(cwd, ["branch", "--show-current"]);
+  if (branch) intro.branch = branch;
+  const [gitDir, commonDir] = await Promise.all([git(cwd, ["rev-parse", "--git-dir"]), git(cwd, ["rev-parse", "--git-common-dir"])]);
+  if (gitDir && commonDir && resolve(cwd, gitDir) !== resolve(cwd, commonDir)) intro.worktree = basename(toplevel);
+  return intro;
+}
+
+const INTRO_ORDER: (keyof Intro)[] = ["repo", "branch", "worktree", "purpose"];
 
 export default function ompMail(pi: ExtensionAPI) {
   const z = pi.zod;
@@ -81,6 +117,7 @@ export default function ompMail(pi: ExtensionAPI) {
   let injected = new Set<string>();
   let lastSpawn = 0;
   let latestAgents: AgentRow[] = [];
+  let intro: Intro = {}; // repo/branch/worktree gathered locally; purpose persisted by the daemon
   const pending = new Map<string, (v: Frame | null) => void>();
 
   const log = (msg: string) => { try { pi.logger?.debug(`[omp-mail] ${msg}`); } catch {} };
@@ -217,12 +254,27 @@ export default function ompMail(pi: ExtensionAPI) {
     });
   }
 
+  // Send the locally gathered card (repo/branch/worktree). Purpose lives in
+  // the daemon, so it is deliberately not part of this patch.
+  function pushIntro() {
+    const { purpose: _p, ...local } = intro;
+    if (Object.keys(local).length) sendFrame({ type: "intro", intro: local });
+  }
+
   function onRegistered(f: Frame) {
     slug = f.slug ?? slug;
     name = f.name ?? null;
+    if (f.intro?.purpose) intro.purpose = f.intro.purpose;
     log(`registered addr=${myAddr()}`);
+    pushIntro();
     // Herdr clears pane names when the occupant exits; re-apply after restart/switch.
     herdrFollow(name);
+  }
+
+  function renderCard(): string {
+    const fields: [string, string | undefined][] = [["name", myAddr()], ["title", title]];
+    for (const k of INTRO_ORDER) fields.push([k, intro[k]]);
+    return fields.filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`).join("\n");
   }
 
   function handleFrame(f: Frame) {
@@ -336,8 +388,10 @@ export default function ompMail(pi: ExtensionAPI) {
     if (!latestAgents.length) return "No agents registered.";
     return latestAgents
       .map((a) => {
-        const row = `${a.alive ? "●" : "○"} ${a.name ?? a.slug} · ${a.title ?? ""} · ${basename(a.cwd ?? "")} · ${a.alive ? "live" : "offline"}`;
-        return verbose ? `${row} · ${a.sessionId} · ${a.cwd ?? ""}` : row;
+        const i = a.intro ?? {};
+        const repo = i.repo ? ` · ${i.repo}${i.branch ? `@${i.branch}` : ""}` : "";
+        const row = `${a.alive ? "●" : "○"} ${a.name ?? a.slug} · ${a.title ?? ""} · ${basename(a.cwd ?? "")}${repo} · ${a.alive ? "live" : "offline"}`;
+        return verbose ? `${row} · ${a.sessionId} · ${a.cwd ?? ""}${i.purpose ? ` · ${i.purpose}` : ""}` : row;
       })
       .join("\n");
   }
@@ -355,6 +409,7 @@ export default function ompMail(pi: ExtensionAPI) {
     ctxRef = ctx;
     refreshIdentity(true);
     log(`session_start id=${sessionId} title=${title}`);
+    void gatherIntro(ctx.cwd ?? process.cwd()).then((g) => { intro = { ...g, purpose: intro.purpose }; pushIntro(); });
     mkdirSync(MAIL_DIR, { recursive: true });
     if (!existsSync(SOCK)) ensureDaemon();
     connectLoop();
@@ -449,6 +504,22 @@ export default function ompMail(pi: ExtensionAPI) {
           name = res.name ?? null;
           herdrFollow(name);
           notify(name ? `name set: ${name}` : `name cleared · address ${myAddr()}`);
+          break;
+        }
+        case "purpose": {
+          const text = rest.join(" ").replace(/^["']|["']$/g, "");
+          if (!text) return notify(`purpose: ${intro.purpose ?? "(none)"}  (set: /mail purpose <text> · clear: /mail purpose -)`);
+          if (!connected) return notify("daemon not connected");
+          const res = await request({ type: "intro", intro: { purpose: text === "-" ? null : text } }, 2000);
+          if (res?.type !== "ok") return notify(`purpose error: ${res?.message ?? "no response"}`);
+          intro.purpose = res.intro?.purpose;
+          notify(intro.purpose ? `purpose set: ${intro.purpose}` : "purpose cleared");
+          break;
+        }
+        case "hello": {
+          const to = rest[0];
+          if (!to) return notify("usage: /mail hello <to|all>");
+          reportSend(to, `hello from ${myAddr()}`, await sendMail(to, `hello from ${myAddr()}`, renderCard()));
           break;
         }
         case "agents": {

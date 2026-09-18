@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // omp-mail daemon — singleton inter-session mailbox for omp.
 // Newline-delimited JSON over Unix socket ~/.omp/mail-daemon.sock
-// Frames: register | meta | name | send | list | inbox | unregister
+// Frames: register | meta | name | intro | send | list | inbox | unregister
 import { createServer, connect as netConnect } from "node:net";
 import {
   appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync,
@@ -91,6 +91,22 @@ function resolveTarget(to, senderId) {
 
 const addrOf = (a) => a?.name ?? a?.slug;
 
+// Intro card: short self-description a session shares with peers. Only these
+// keys travel, each a string (or null to clear) capped at 200 chars — never
+// absolute paths (the extension sends repo identifiers, not locations).
+const INTRO_KEYS = ["repo", "branch", "worktree", "purpose"];
+function mergeIntro(prev, patch) {
+  const out = { ...(prev ?? {}) };
+  if (!patch || typeof patch !== "object") return out;
+  for (const k of INTRO_KEYS) {
+    if (!(k in patch)) continue;
+    const v = patch[k];
+    if (v === null || v === "") delete out[k];
+    else if (typeof v === "string") out[k] = v.slice(0, 200);
+  }
+  return out;
+}
+
 // --- mailboxes ------------------------------------------------------------
 const mailboxPath = (id) => join(MAIL_DIR, `${id}.jsonl`);
 const readMailbox = (id) => {
@@ -147,6 +163,7 @@ const server = createServer((socket) => {
           lastSeen: Date.now(),
           alive: true,
           cursor: existing.cursor ?? 0,
+          intro: existing.intro ?? {},
         };
         saveRegistry();
         log(`register ${id} addr=${addrOf(registry[id])} title=${JSON.stringify(title)} pid=${registry[id].pid}`);
@@ -158,7 +175,7 @@ const server = createServer((socket) => {
         saveRegistry();
         sendTo(socket, {
           type: "ok", op: "register", sessionId: id,
-          slug: registry[id].slug, name: registry[id].name, reqId: frame.reqId,
+          slug: registry[id].slug, name: registry[id].name, intro: registry[id].intro, reqId: frame.reqId,
         });
         break;
       }
@@ -204,6 +221,16 @@ const server = createServer((socket) => {
         sendTo(socket, { type: "ok", op: "name", sessionId, name: want, reqId: frame.reqId });
         break;
       }
+      case "intro": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "intro", message: "not registered", reqId: frame.reqId });
+        const a = registry[sessionId];
+        if (!a) return sendTo(socket, { type: "error", op: "intro", message: "unknown session", reqId: frame.reqId });
+        a.intro = mergeIntro(a.intro, frame.intro);
+        saveRegistry();
+        log(`intro ${sessionId} ${JSON.stringify(a.intro)}`);
+        sendTo(socket, { type: "ok", op: "intro", sessionId, intro: a.intro, reqId: frame.reqId });
+        break;
+      }
       case "send": {
         if (!sessionId) return sendTo(socket, { type: "error", op: "send", message: "not registered", reqId: frame.reqId });
         const targets = resolveTarget(frame.to, sessionId);
@@ -245,7 +272,7 @@ const server = createServer((socket) => {
         const agents = Object.entries(registry)
           .map(([sessionId, a]) => ({
             sessionId, name: a.name ?? null, slug: a.slug, title: a.title,
-            cwd: a.cwd, pid: a.pid, lastSeen: a.lastSeen, alive: a.alive,
+            cwd: a.cwd, pid: a.pid, lastSeen: a.lastSeen, alive: a.alive, intro: a.intro ?? {},
           }))
           .sort((a, b) => b.lastSeen - a.lastSeen);
         sendTo(socket, { type: "agents", agents, reqId: frame.reqId });
