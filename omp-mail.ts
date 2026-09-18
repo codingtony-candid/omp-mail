@@ -187,10 +187,42 @@ export default function ompMail(pi: ExtensionAPI) {
     try { sock.write(JSON.stringify(obj) + "\n"); return true; } catch { return false; }
   }
 
+  // --- herdr follow (optional) ---------------------------------------------
+  // Mirror the mail name onto the Herdr pane agent (`herdr agent rename`).
+  // Strictly one-way (mail → Herdr) and detection-gated: outside a Herdr pane
+  // nothing here runs — no binary lookup, no spawn, no log line.
+  // OMP_MAIL_HERDR=0 disables it inside Herdr too.
+  const herdrPane = process.env.HERDR_PANE_ID ?? "";
+  let herdrEligible = process.env.HERDR_ENV === "1" && herdrPane !== "" && process.env.OMP_MAIL_HERDR !== "0";
+  let herdrApplied: string | null = null; // the pane name *we* set; never clear one we didn't
+
+  function herdrFollow(n: string | null) {
+    if (!herdrEligible) return;
+    if (n === null && herdrApplied === null) return;
+    if (n !== null && n === herdrApplied) return;
+    const args = ["agent", "rename", herdrPane, n ?? "--clear"];
+    let stderr = "";
+    let errored = false;
+    const child = spawn("herdr", args, { stdio: ["ignore", "ignore", "pipe"] });
+    child.stderr?.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+    child.on("error", (e: NodeJS.ErrnoException) => {
+      errored = true;
+      if (e.code === "ENOENT") herdrEligible = false; // no herdr binary: stay silent for this process
+      log(`herdr unavailable: ${e.code ?? e.message}`);
+    });
+    child.on("exit", (code) => {
+      if (errored) return;
+      if (code === 0) { herdrApplied = n; log(`herdr pane name ${n === null ? "cleared" : `= ${n}`}`); return; }
+      ctxRef?.ui.notify(`herdr rename failed: ${stderr.trim().split("\n")[0] || `exit ${code}`}`, "warning");
+    });
+  }
+
   function onRegistered(f: Frame) {
     slug = f.slug ?? slug;
     name = f.name ?? null;
     log(`registered addr=${myAddr()}`);
+    // Herdr clears pane names when the occupant exits; re-apply after restart/switch.
+    herdrFollow(name);
   }
 
   function handleFrame(f: Frame) {
@@ -415,6 +447,7 @@ export default function ompMail(pi: ExtensionAPI) {
           const res = await request({ type: "name", name: want === "-" ? null : want }, 2000);
           if (res?.type !== "ok") return notify(`name error: ${res?.message ?? "no response"}`);
           name = res.name ?? null;
+          herdrFollow(name);
           notify(name ? `name set: ${name}` : `name cleared · address ${myAddr()}`);
           break;
         }

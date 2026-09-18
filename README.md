@@ -154,6 +154,19 @@ Agents use the same surface via tools:
 - `mail_send(to, subject, body)` — `to` accepts name (preferred), slug, `"all"`
 - `mail_agents()` — roster with address / title / dir / live state (no ids)
 
+## Herdr integration (optional)
+
+Inside a [Herdr](https://github.com/can1357/herdr) pane (`HERDR_ENV=1` and
+`HERDR_PANE_ID` set), `/mail name arthur` also runs
+`herdr agent rename <pane> arthur`, so the pane agent carries the same name
+peers use to mail you; `/mail name -` clears it again. The mirror is one-way
+(mail → Herdr), re-applied on session start (Herdr forgets pane names when the
+occupant exits), and only ever clears a pane name this extension set.
+
+Outside Herdr nothing happens — no binary lookup, no spawn. Set
+`OMP_MAIL_HERDR=0` to disable the mirror inside Herdr too. A failed rename
+shows a warning and keeps the mail name.
+
 ## Teach your agents to use it
 
 `skills/omp-mail/SKILL.md` teaches the model the mail channel: reply by mail
