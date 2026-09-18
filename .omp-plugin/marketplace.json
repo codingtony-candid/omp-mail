@@ -2,21 +2,20 @@
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "omp-mail",
   "owner": {
-    "name": "Jökull Sólberg Auðunsson",
-    "email": "jokull@solberg.is"
+    "name": "codingtony-candid"
   },
   "metadata": {
     "description": "Federated agent mail for oh-my-pi: inter-session messaging across omp processes",
-    "version": "0.1.1"
+    "version": "0.2.0"
   },
   "plugins": [
     {
       "name": "omp-mail",
-      "description": "Inter-session agent mail: mail_send/mail_agents tools, /mail command, auto-slug + alias addressing, broadcast, offline inbox-on-resume",
+      "description": "Inter-session agent mail: mail_send/mail_agents tools, /mail command, name-first addressing (name → slug), broadcast, offline inbox-on-resume, optional Herdr pane naming, intro cards, cross-machine federation over TLS",
       "source": "./",
-      "version": "0.1.1",
+      "version": "0.2.0",
       "category": "development",
-      "homepage": "https://github.com/jokull/omp-mail",
+      "homepage": "https://github.com/codingtony-candid/omp-mail",
       "keywords": ["omp", "agent", "mail", "messaging"]
     }
   ]

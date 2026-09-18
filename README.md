@@ -1,12 +1,17 @@
 # omp-mail — federated agent mail for oh-my-pi
 
+Forked from [jokull/omp-mail](https://github.com/jokull/omp-mail) (MIT). This
+fork makes human names the primary address, mirrors names onto Herdr panes,
+adds session intro cards, and federates daemons across machines over TLS.
+
 Inter-session messaging for `omp`: separate agent processes send each other mail
-through a singleton mailbox daemon. Sessions are addressed by **session id**,
-an **auto-generated slug**, or a **user alias** — mail is delivered live when
-the recipient is running, and stored for **inbox-on-resume** when it is not.
+through a singleton mailbox daemon. Sessions are addressed by **name**
+(`/mail name arthur`), falling back to an **auto-generated slug** — mail is
+delivered live when the recipient is running, and stored for
+**inbox-on-resume** when it is not.
 
 No core changes — it is a plain [extension](https://github.com/can1357/oh-my-pi) plus a small Node daemon.
-Install: `/marketplace add jokull/omp-mail` → `/marketplace install omp-mail@omp-mail`.
+Install: `/marketplace add codingtony-candid/omp-mail` → `/marketplace install omp-mail@omp-mail`.
 
 ## Sending mail
 
@@ -91,11 +96,11 @@ omp (agent A)        omp (agent B)        omp (agent C)
 It's on a marketplace — two commands:
 
 ```
-/marketplace add jokull/omp-mail
+/marketplace add codingtony-candid/omp-mail
 /marketplace install omp-mail@omp-mail
 ```
 
-(CLI equivalents: `omp plugin marketplace add jokull/omp-mail` then `omp plugin install omp-mail@omp-mail`.)
+(CLI equivalents: `omp plugin marketplace add codingtony-candid/omp-mail` then `omp plugin install omp-mail@omp-mail`.)
 
 Prefer iterating on the code? Link the repo — changes are live on the next omp start:
 
@@ -110,14 +115,25 @@ omp plugin link /path/to/omp-mail
 omp -e /path/to/omp-mail/omp-mail.ts
 
 # 2) global — loads in every omp session
-cp omp-mail.ts daemon.mjs ~/.omp/agent/extensions/
+cp omp-mail.ts daemon.mjs federation.mjs ~/.omp/agent/extensions/
 
 # 3) project-local
-mkdir -p .omp/extensions && cp omp-mail.ts daemon.mjs .omp/extensions/
+mkdir -p .omp/extensions && cp omp-mail.ts daemon.mjs federation.mjs .omp/extensions/
 ```
 
 The daemon auto-spawns on first use — nothing else to start. Override the
 daemon path with `OMP_MAIL_DAEMON=/path/to/daemon.mjs`.
+
+### Environment
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `OMP_MAIL_HOME` | `~/.omp` | State root: `mail/` (mailboxes + registry), daemon log/pid, federation keys |
+| `OMP_MAIL_SOCK` | `$OMP_MAIL_HOME/mail-daemon.sock` | Daemon socket (extension and daemon must agree) |
+| `OMP_MAIL_DAEMON` | bundled `daemon.mjs` | Daemon script the extension spawns |
+
+Run `npm test` (Node ≥ 22, no dependencies) to exercise the daemon in an
+isolated temp home.
 
 ## Commands
 

@@ -1,12 +1,16 @@
 {
   "name": "omp-mail",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Federated agent mail for oh-my-pi: inter-session messaging across omp processes via a singleton mailbox daemon",
   "license": "MIT",
   "type": "module",
+  "scripts": {
+    "test": "node --test 'test/*.test.*'"
+  },
   "files": [
     "omp-mail.ts",
     "daemon.mjs",
+    "federation.mjs",
     "skills/",
     "README.md"
   ],
@@ -24,9 +28,9 @@
     "agent",
     "messaging"
   ],
-  "homepage": "https://github.com/jokull/omp-mail",
+  "homepage": "https://github.com/codingtony-candid/omp-mail",
   "repository": {
     "type": "git",
-    "url": "https://github.com/jokull/omp-mail"
+    "url": "https://github.com/codingtony-candid/omp-mail"
   }
 }

@@ -11,9 +11,9 @@ import { homedir } from "node:os";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const HOME = homedir();
-const SOCK = join(HOME, ".omp", "mail-daemon.sock");
-const MAIL_DIR = join(HOME, ".omp", "mail");
+const OMP_MAIL_HOME = process.env.OMP_MAIL_HOME ?? join(homedir(), ".omp");
+const SOCK = process.env.OMP_MAIL_SOCK ?? join(OMP_MAIL_HOME, "mail-daemon.sock");
+const MAIL_DIR = join(OMP_MAIL_HOME, "mail");
 const DAEMON_PATH = process.env.OMP_MAIL_DAEMON ?? fileURLToPath(new URL("./daemon.mjs", import.meta.url));
 
 interface MailMsg {

@@ -10,12 +10,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 
-const HOME = homedir();
-const SOCK = join(HOME, ".omp", "mail-daemon.sock");
-const MAIL_DIR = join(HOME, ".omp", "mail");
+const OMP_MAIL_HOME = process.env.OMP_MAIL_HOME ?? join(homedir(), ".omp");
+const SOCK = process.env.OMP_MAIL_SOCK ?? join(OMP_MAIL_HOME, "mail-daemon.sock");
+const MAIL_DIR = join(OMP_MAIL_HOME, "mail");
 const REGISTRY = join(MAIL_DIR, "agents.json");
-const LOG_PATH = join(HOME, ".omp", "mail-daemon.log");
-const PID_PATH = join(HOME, ".omp", "mail-daemon.pid");
+const LOG_PATH = join(OMP_MAIL_HOME, "mail-daemon.log");
+const PID_PATH = join(OMP_MAIL_HOME, "mail-daemon.pid");
 
 mkdirSync(MAIL_DIR, { recursive: true });
 
