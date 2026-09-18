@@ -2,6 +2,7 @@
 // omp-mail daemon — singleton inter-session mailbox for omp.
 // Newline-delimited JSON over Unix socket ~/.omp/mail-daemon.sock
 // Frames: register | meta | name | intro | send | list | inbox | unregister
+//         serve | connect | disconnect | peers | revoke | rotate   (federation)
 import { createServer, connect as netConnect } from "node:net";
 import {
   appendFileSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync,
@@ -9,6 +10,7 @@ import {
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { createFederation, splitAddr } from "./federation.mjs";
 
 const OMP_MAIL_HOME = process.env.OMP_MAIL_HOME ?? join(homedir(), ".omp");
 const SOCK = process.env.OMP_MAIL_SOCK ?? join(OMP_MAIL_HOME, "mail-daemon.sock");
@@ -120,6 +122,48 @@ const lastSeq = (id) => { const m = readMailbox(id); return m.length ? m[m.lengt
 const appendMail = (id, msg) => appendFileSync(mailboxPath(id), JSON.stringify(msg) + "\n");
 const sendTo = (socket, obj) => { try { if (socket && !socket.destroyed) socket.write(JSON.stringify(obj) + "\n"); } catch {} };
 
+// Append + live-push one message to each target mailbox. Shared by local
+// sends and mail arriving from a federated peer.
+function deliverTo(targets, base) {
+  let live = 0;
+  for (const t of targets) {
+    const msg = { ...base, to: t, seq: lastSeq(t) + 1 };
+    appendMail(t, msg);
+    const sock = clients.get(t);
+    if (sock) { sendTo(sock, { type: "mail", ...msg }); live++; }
+    else log(`mail ${msg.id} -> ${t} (offline, stored seq=${msg.seq})`);
+  }
+  return live;
+}
+
+// --- federation -------------------------------------------------------------
+const fed = createFederation({
+  home: OMP_MAIL_HOME,
+  log,
+  // What peers may know about local sessions: address, title, intro. No cwd, no ids.
+  localSessions: () => Object.values(registry)
+    .filter((a) => a.alive)
+    .map((a) => ({ addr: addrOf(a), title: a.title ?? "", intro: a.intro ?? {} })),
+  // Mail arriving from a peer; `msg` is peer-supplied and re-shaped here.
+  deliverLocal: (addr, msg) => {
+    const targets = resolveTarget(addr, null);
+    if (!targets?.length) return { ok: false, message: `unknown recipient: ${addr}` };
+    const base = {
+      id: typeof msg.id === "string" ? msg.id.slice(0, 64) : `${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`,
+      from: String(msg.from ?? "").slice(0, 128),
+      fromAddr: String(msg.fromAddr ?? "?").slice(0, 96),
+      fromTitle: String(msg.fromTitle ?? "").slice(0, 200),
+      subject: String(msg.subject ?? "").slice(0, 500),
+      body: String(msg.body ?? "").slice(0, 200_000),
+      ts: Number(msg.ts) || Date.now(),
+      remote: true,
+    };
+    const live = deliverTo(targets, base);
+    log(`remote mail "${base.subject || "(no subject)"}" ${base.fromAddr} -> ${addr} (${targets.length} mailbox(es), ${live} live)`);
+    return { ok: true, live };
+  },
+});
+
 // Session ids arrive on the wire from any local client and become both an
 // object key (registry[id]) and a filename component (mailboxPath). Never
 // trust them un-sanitized: reject anything that could escape MAIL_DIR via a
@@ -167,6 +211,7 @@ const server = createServer((socket) => {
         };
         saveRegistry();
         log(`register ${id} addr=${addrOf(registry[id])} title=${JSON.stringify(title)} pid=${registry[id].pid}`);
+        fed.rosterChanged();
         // Replay undelivered mail
         const msgs = readMailbox(id).filter((m) => m.seq > registry[id].cursor);
         for (const m of msgs) sendTo(socket, { type: "mail", ...m });
@@ -184,6 +229,7 @@ const server = createServer((socket) => {
           registry[sessionId].alive = false;
           registry[sessionId].lastSeen = Date.now();
           saveRegistry();
+          fed.rosterChanged();
         }
         break;
       }
@@ -196,6 +242,7 @@ const server = createServer((socket) => {
           // slug is a stable address — never re-rolled on title changes
           saveRegistry();
           log(`meta ${sessionId} title=${JSON.stringify(a.title)} slug=${a.slug}`);
+          fed.rosterChanged();
         }
         sendTo(socket, { type: "ok", op: "meta", sessionId, slug: a.slug, reqId: frame.reqId });
         break;
@@ -218,6 +265,7 @@ const server = createServer((socket) => {
         a.name = want;
         saveRegistry();
         log(`name ${sessionId} ${want === null ? "cleared" : `= ${want}`}`);
+        fed.rosterChanged();
         sendTo(socket, { type: "ok", op: "name", sessionId, name: want, reqId: frame.reqId });
         break;
       }
@@ -228,23 +276,12 @@ const server = createServer((socket) => {
         a.intro = mergeIntro(a.intro, frame.intro);
         saveRegistry();
         log(`intro ${sessionId} ${JSON.stringify(a.intro)}`);
+        fed.rosterChanged();
         sendTo(socket, { type: "ok", op: "intro", sessionId, intro: a.intro, reqId: frame.reqId });
         break;
       }
       case "send": {
         if (!sessionId) return sendTo(socket, { type: "error", op: "send", message: "not registered", reqId: frame.reqId });
-        const targets = resolveTarget(frame.to, sessionId);
-        if (!targets || !targets.length) {
-          const message = frame.to === "all" ? "no other sessions registered" : `unknown recipient: ${frame.to}`;
-          return sendTo(socket, { type: "error", op: "send", message, reqId: frame.reqId });
-        }
-        if (targets.length === 1 && targets[0] === sessionId) {
-          return sendTo(socket, {
-            type: "error", op: "send",
-            message: `self-send blocked: "${frame.to}" resolves to your own session`,
-            reqId: frame.reqId,
-          });
-        }
         const me = registry[sessionId];
         const base = {
           id: `${Date.now().toString(36)}-${randomBytes(4).toString("hex")}`,
@@ -255,14 +292,34 @@ const server = createServer((socket) => {
           body: frame.body ?? "",
           ts: Date.now(),
         };
-        let live = 0;
-        for (const t of targets) {
-          const msg = { ...base, to: t, seq: lastSeq(t) + 1 };
-          appendMail(t, msg);
-          const sock = clients.get(t);
-          if (sock) { sendTo(sock, { type: "mail", ...msg }); live++; }
-          else log(`mail ${msg.id} -> ${t} (offline, stored seq=${msg.seq})`);
+        let to = typeof frame.to === "string" ? frame.to : "";
+        const [addr, peer] = splitAddr(to);
+        if (peer !== null && peer !== fed.ownLabel()) {
+          // Remote: hand to federation; the reply is asynchronous.
+          fed.send(to, { ...base, fromAddr: `${base.fromAddr}@${fed.ownLabel()}` }).then((r) => {
+            if (r.ok) {
+              log(`send "${base.subject || "(no subject)"}" ${base.from} -> ${to} (remote, ${r.live ?? 0} live)`);
+              sendTo(socket, { type: "ok", op: "send", to, toId: null, delivered: 1, live: r.live ?? 0, remote: true, reqId: frame.reqId });
+            } else {
+              sendTo(socket, { type: "error", op: "send", message: `${to}: ${r.message}`, reqId: frame.reqId });
+            }
+          });
+          break;
         }
+        if (peer !== null) to = addr; // name@<own label> is just a local address
+        const targets = resolveTarget(to, sessionId);
+        if (!targets || !targets.length) {
+          const message = to === "all" ? "no other sessions registered" : `unknown recipient: ${frame.to}`;
+          return sendTo(socket, { type: "error", op: "send", message, reqId: frame.reqId });
+        }
+        if (targets.length === 1 && targets[0] === sessionId) {
+          return sendTo(socket, {
+            type: "error", op: "send",
+            message: `self-send blocked: "${frame.to}" resolves to your own session`,
+            reqId: frame.reqId,
+          });
+        }
+        const live = deliverTo(targets, base);
         log(`send "${base.subject || "(no subject)"}" ${base.from} -> ${frame.to} (${targets.length} mailbox(es), ${live} live)`);
         sendTo(socket, { type: "ok", op: "send", to: frame.to, toId: targets.length === 1 ? targets[0] : null, delivered: targets.length, live, reqId: frame.reqId });
         break;
@@ -275,12 +332,54 @@ const server = createServer((socket) => {
             cwd: a.cwd, pid: a.pid, lastSeen: a.lastSeen, alive: a.alive, intro: a.intro ?? {},
           }))
           .sort((a, b) => b.lastSeen - a.lastSeen);
+        // Federated sessions: address already qualified `name@peer`; no id, no cwd.
+        for (const s of fed.remoteSessions()) {
+          agents.push({ sessionId: null, name: s.addr, slug: s.addr, title: s.title, cwd: "", pid: 0, lastSeen: 0, alive: true, intro: s.intro, remote: true, peer: s.peer });
+        }
         sendTo(socket, { type: "agents", agents, reqId: frame.reqId });
         break;
       }
       case "inbox": {
         if (!sessionId) return sendTo(socket, { type: "error", op: "inbox", message: "not registered", reqId: frame.reqId });
         sendTo(socket, { type: "inbox", messages: readMailbox(sessionId).slice(-50), reqId: frame.reqId });
+        break;
+      }
+      // --- federation management (any registered session may drive it) ---
+      case "serve": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "serve", message: "not registered", reqId: frame.reqId });
+        fed.serve({ port: frame.port, bind: frame.bind, as: frame.as })
+          .then((r) => sendTo(socket, { type: "ok", op: "serve", ...r, note: "substitute a reachable IP/tailnet name for the host part if needed", reqId: frame.reqId }))
+          .catch((e) => sendTo(socket, { type: "error", op: "serve", message: e.message, reqId: frame.reqId }));
+        break;
+      }
+      case "connect": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "connect", message: "not registered", reqId: frame.reqId });
+        fed.connectHub({ code: frame.code, as: frame.as }).then((r) => {
+          if (r.ok) sendTo(socket, { type: "ok", op: "connect", label: r.label, hubLabel: r.hubLabel, sessions: r.sessions, reqId: frame.reqId });
+          else sendTo(socket, { type: "error", op: "connect", message: r.message, reqId: frame.reqId });
+        });
+        break;
+      }
+      case "disconnect": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "disconnect", message: "not registered", reqId: frame.reqId });
+        sendTo(socket, { type: "ok", op: "disconnect", had: fed.disconnect(), reqId: frame.reqId });
+        break;
+      }
+      case "peers": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "peers", message: "not registered", reqId: frame.reqId });
+        sendTo(socket, { type: "peers", label: fed.ownLabel(), peers: fed.peers(), reqId: frame.reqId });
+        break;
+      }
+      case "revoke": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "revoke", message: "not registered", reqId: frame.reqId });
+        if (!fed.revoke(frame.label)) return sendTo(socket, { type: "error", op: "revoke", message: `no such link: ${frame.label}`, reqId: frame.reqId });
+        sendTo(socket, { type: "ok", op: "revoke", label: frame.label, reqId: frame.reqId });
+        break;
+      }
+      case "rotate": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "rotate", message: "not registered", reqId: frame.reqId });
+        try { sendTo(socket, { type: "ok", op: "rotate", code: fed.rotate(), reqId: frame.reqId }); }
+        catch (e) { sendTo(socket, { type: "error", op: "rotate", message: e.message, reqId: frame.reqId }); }
         break;
       }
       default:
@@ -308,6 +407,7 @@ const server = createServer((socket) => {
         saveRegistry();
       }
       log(`disconnect ${sessionId}`);
+      fed.rosterChanged();
     }
   });
 
@@ -332,5 +432,6 @@ server.on("error", (err) => {
 function onListen() {
   writeFileSync(PID_PATH, String(process.pid));
   log(`omp-mail daemon listening on ${SOCK} (pid ${process.pid})`);
+  fed.start();
 }
 server.listen(SOCK, onListen);
