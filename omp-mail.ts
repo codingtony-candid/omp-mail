@@ -290,10 +290,13 @@ export default function ompMail(pi: ExtensionAPI) {
   let herdrEligible = process.env.HERDR_ENV === "1" && herdrPane !== "" && process.env.OMP_MAIL_HERDR !== "0";
   let herdrApplied: string | null = null; // the pane name *we* set; never clear one we didn't
 
-  function herdrFollow(n: string | null) {
+  // `force` re-applies a name we believe is already set: Herdr drops pane names
+  // whenever it sees a new occupant (plan mode's planner sessions, /new, restarts)
+  // without telling us, and `agent rename` to the current name is idempotent.
+  function herdrFollow(n: string | null, force = false) {
     if (!herdrEligible) return;
     if (n === null && herdrApplied === null) return;
-    if (n !== null && n === herdrApplied) return;
+    if (!force && n !== null && n === herdrApplied) return;
     const args = ["agent", "rename", herdrPane, n ?? "--clear"];
     let stderr = "";
     let errored = false;
@@ -339,8 +342,9 @@ export default function ompMail(pi: ExtensionAPI) {
     if (f.intro?.purpose) intro.purpose = f.intro.purpose;
     log(`registered addr=${myAddr()}`);
     pushIntro();
-    // Herdr clears pane names when the occupant exits; re-apply after restart/switch.
-    herdrFollow(name);
+    // Herdr clears pane names when the occupant changes; re-apply on every register
+    // (start, /new, plan accept, reconnect) even if we think it is already set.
+    herdrFollow(name, true);
   }
 
   function renderCard(): string {

@@ -60,19 +60,19 @@ test("inside Herdr: name set renames the pane, clear clears it", async () => {
   ext.shutdown();
 });
 
-test("/new keeps the mail name and leaves the Herdr pane name alone", async () => {
+test("/new keeps the mail name and re-applies it to the Herdr pane (Herdr may have dropped it)", async () => {
   process.env.HERDR_ENV = "1";
   process.env.HERDR_PANE_ID = "pane-11";
   const ext = await boot({ sessionId: "hd-f-000001" });
   assert.equal(await ext.run("name ford"), "name set: ford");
   await waitFor(() => argv().length === 1);
-  // omp /new: same process, new session id, session_switch fires.
+  // omp /new (or plan accept): same process, new session id, session_switch fires.
   ext.ctx.sessionManager.getSessionId = () => "hd-f-000002";
   await ext.handlers.get("session_switch")({}, ext.ctx);
   await waitFor(async () => (await ext.run("whoami")).includes("id hd-f-000002"));
   assert.match(await ext.run("whoami"), /^you are "ford" /);
-  await sleep(250);
-  assert.deepEqual(argv(), ["agent rename pane-11 ford"]);
+  await waitFor(() => argv().length === 2);
+  assert.deepEqual(argv(), ["agent rename pane-11 ford", "agent rename pane-11 ford"]); // re-applied, never --clear
   ext.shutdown();
 });
 
