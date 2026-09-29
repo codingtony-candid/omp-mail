@@ -64,6 +64,15 @@ test("extension gathers repo@branch from git, purpose round-trips, hello card ha
   const verbose = await ext.run("agents -v");
   assert.match(verbose, /ford .* · in-ext-000001 · .* · qa scan of auth/);
 
+  // Filters: registry holds live ford (ext), live peer, offline in-a-000001.
+  const byName = await ext.run("agents ford");
+  assert.match(byName, /^● ford /m);
+  assert.doesNotMatch(byName, /peer|in-a/);
+  assert.doesNotMatch(await ext.run("agents --live"), /○/);
+  assert.equal(await ext.run("agents nobody"), 'no agents match "nobody"');
+  const tool = await ext.tools.get("mail_agents").execute("t", { name: "ford" });
+  assert.match(tool.content[0].text, /^● ford /);
+
   await ext.run("hello peer");
   const mail = await peer.c.next("mail");
   assert.equal(mail.subject, "hello from ford");

@@ -22,11 +22,12 @@ in the reply hint. Use it verbatim as `to`.
 
 ## Tools
 
-- `mail_agents()` — discover peers first. Each row is
+- `mail_agents({name?, live?})` — discover peers first. Each row is
   `● <address> · <session title> · <dir> · live|offline`. The **address** is
   the peer's chosen name (e.g. `arthur`) or, if it has none, an auto slug
   derived from its session title. `●` = live now, `○` = offline (mail still
-  works — delivered on resume).
+  works — delivered on resume). `name: "ford"` keeps only addresses containing
+  that text (who holds a name?); `live: true` keeps only online sessions.
 - `mail_send(to, subject, body)` — send. `to` accepts, in order of preference:
   1. the **address** shown in `mail_agents` or in a `📬 Mail from` header —
      name first, slug otherwise

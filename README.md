@@ -82,14 +82,16 @@ omp (agent A)        omp (agent B)        omp (agent C)
 - **Addressing** — resolved as: **name** → slug → session id → unique id prefix.
   - **Name**: `/mail name arthur` pins the address you want peers to use.
     Grammar `[a-z][a-z0-9_-]{0,31}` (same as Herdr agent names); unique across
-    live and offline sessions, and never colliding with another session's slug.
+    live sessions and never colliding with another session's slug. A name held
+    by an **offline** session is taken over automatically; the name follows
+    the process across omp `/new`.
   - **Slug**: auto fallback derived from the session title (cwd basename until
     OMP generates a title), deduped `-2`, `-3` …
   - **Title**: the session's auto-title, shown for context only — never an address.
 - **Agent tools** — `mail_send` and `mail_agents`, so agents discover and
   message each other without human help.
 - **Human surface** — `/mail` command: `whoami`, `name`, `agents`, `inbox`,
-  `test`.
+  `prune`, `forget`, `test`, `help`.
 
 ## Install
 
@@ -140,17 +142,22 @@ isolated temp home.
 ```
 /mail arthur quick-check all good   # send: <to> <subject> <body…>
 /mail send arthur quick-check ok    # same, explicit (when <to> collides with a subcommand)
-/mail name ford                     # pin this session's address
+/mail name ford                     # pin this session's address (survives /new; takes over an offline holder's name)
 /mail name -                        # clear it (address falls back to the slug)
 /mail name                          # show current name + address
 /mail agents                        # who's around: ● addr · title · dir · repo@branch · live
 /mail agents -v                     # …plus session id, full cwd, purpose
+/mail agents --live                 # online sessions only
+/mail agents ford                   # address filter (substring of name or slug); flags compose
 /mail purpose "qa scan of auth"     # one-line purpose peers see in agents -v and hello
 /mail purpose -                     # clear it
 /mail hello arthur                  # mail your intro card to one peer (or `all`)
 /mail inbox                         # last 8 messages
 /mail whoami                        # you are "ford" · session "…" · slug … · id …
 /mail test                          # daemon round-trip check
+/mail prune [days]                  # remove offline sessions not seen for N days (default 7; 0 = all offline) — registry + mailbox
+/mail forget <name|slug>            # remove one offline session
+/mail help                          # this list (also bare /mail)
 
 /mail serve [port] [--as label] [--bind addr]   # become a hub; prints the pairing code
 /mail connect <code> [--as label]               # join a hub as a spoke (persisted, auto-reconnects)
@@ -164,7 +171,8 @@ isolated temp home.
 Agents use the same surface via tools:
 
 - `mail_send(to, subject, body)` — `to` accepts name (preferred), slug, `name@peer`, `"all"`
-- `mail_agents()` — roster with address / title / dir-or-@peer / live state (no ids)
+- `mail_agents({name?, live?})` — roster with address / title / dir-or-@peer / live state (no ids);
+  `name` filters by address substring, `live: true` keeps online sessions only
 
 ## Introduce yourself
 
@@ -191,7 +199,8 @@ Inside a [Herdr](https://github.com/can1357/herdr) pane (`HERDR_ENV=1` and
 `herdr agent rename <pane> arthur`, so the pane agent carries the same name
 peers use to mail you; `/mail name -` clears it again. The mirror is one-way
 (mail → Herdr), re-applied on session start (Herdr forgets pane names when the
-occupant exits), and only ever clears a pane name this extension set.
+occupant exits), kept across omp `/new` (the name moves to the new session id),
+and only ever clears a pane name this extension set.
 
 Outside Herdr nothing happens — no binary lookup, no spawn. Set
 `OMP_MAIL_HERDR=0` to disable the mirror inside Herdr too. A failed rename

@@ -85,6 +85,10 @@ interface Frame {
   sessions?: number;
   peers?: PeerRow[];
   had?: boolean;
+  takenFrom?: string | null;
+  removed?: number;
+  remaining?: number;
+  addr?: string;
 }
 
 /** Structural subset of the omp extension context this file touches. */
@@ -96,10 +100,25 @@ interface ExtCtx {
   setInterval(fn: () => void, ms: number): unknown;
 }
 
-const SUBCOMMANDS = ["whoami", "agents", "name", "purpose", "hello", "send", "inbox", "test", "serve", "connect", "disconnect", "peers", "revoke", "rotate"];
+const SUBCOMMANDS = ["whoami", "agents", "name", "purpose", "hello", "send", "inbox", "test", "help", "prune", "forget", "serve", "connect", "disconnect", "peers", "revoke", "rotate"];
 const USAGE =
-  "omp-mail: /mail <to> <subject> <body> | whoami | agents [-v] | name <n>|- | purpose <text>|- | hello <to|all> | inbox | test\n" +
+  "omp-mail: /mail <to> <subject> <body> | whoami | agents [-v] [--live] [<name>] | name <n>|- | purpose <text>|- | hello <to|all> | inbox | test | prune [days] | forget <addr> | help\n" +
   "federation: /mail serve [port] [--as label] [--bind addr] | connect <code> [--as label] | disconnect | peers | revoke <label> | rotate";
+const HELP = [
+  "/mail <to> <subject> <body…>     send (to = name, slug, name@peer, or all)",
+  "/mail send <to> <subject> <body> same, explicit (when <to> collides with a subcommand)",
+  "/mail agents [-v] [--live] [<name>]  roster · -v adds id/cwd/purpose · --live = online only · <name> = address filter",
+  "/mail name <n> | -               pin / clear this session's address (survives /new; takes a name over from an offline session; mirrored to the Herdr pane)",
+  "/mail purpose <text> | -         one-line purpose shown in agents -v and hello",
+  "/mail prune [days]               remove offline sessions not seen for N days (default 7; 0 = all offline) — registry + mailbox",
+  "/mail forget <name|slug>         remove one offline session",
+  "/mail hello <to|all>             mail your intro card",
+  "/mail inbox                      last 8 messages",
+  "/mail whoami                     address · title · slug · id",
+  "/mail test                       daemon round-trip check",
+  "/mail help                       this text",
+  "federation: serve [port] [--as label] [--bind addr] · connect <code> [--as label] · disconnect · peers · revoke <label> · rotate",
+].join("\n");
 
 // `--as x --bind y` style flags out of a token list; positionals returned in order.
 function parseFlags(tokens: string[]): { flags: Record<string, string>; positional: string[] } {
@@ -143,6 +162,7 @@ export default function ompMail(pi: ExtensionAPI) {
   const z = pi.zod;
 
   let sessionId = "";
+  let inheritFrom: string | null = null; // previous session id after /new; cleared on register ack
   let name: string | null = null; // user-chosen address, from daemon acks
   let title = ""; // session auto-title, display only
   let slug = ""; // daemon-derived fallback address
@@ -315,6 +335,7 @@ export default function ompMail(pi: ExtensionAPI) {
     if (!("name" in f)) return replaceStaleDaemon();
     slug = f.slug ?? slug;
     name = f.name ?? null;
+    inheritFrom = null;
     if (f.intro?.purpose) intro.purpose = f.intro.purpose;
     log(`registered addr=${myAddr()}`);
     pushIntro();
@@ -348,7 +369,10 @@ export default function ompMail(pi: ExtensionAPI) {
     }
   }
 
-  const registerFrame = () => ({ type: "register", sessionId, pid: process.pid, title, cwd: ctxRef?.cwd ?? "" });
+  const registerFrame = () => ({
+    type: "register", sessionId, pid: process.pid, title, cwd: ctxRef?.cwd ?? "",
+    ...(inheritFrom ? { inheritFrom } : {}),
+  });
 
   function connectLoop() {
     if (connected || !ctxRef) return;
@@ -435,9 +459,14 @@ export default function ompMail(pi: ExtensionAPI) {
 
   // Roster rows lead with the address a peer should use. Session ids only
   // appear in the verbose variant (/mail agents -v) — models copy what they see.
-  function formatAgents(verbose = false): string {
-    if (!latestAgents.length) return "No agents registered.";
-    return latestAgents
+  // `query` is a lowercase substring matched against name and slug.
+  function formatAgents({ verbose = false, live = false, query = "" } = {}): string {
+    const rows = latestAgents.filter((a) => (!live || a.alive) && (!query || (a.name ?? "").includes(query) || a.slug.includes(query)));
+    if (!rows.length) {
+      if (!latestAgents.length) return "No agents registered.";
+      return query ? `no agents match "${query}"${live ? " (live)" : ""}` : "no live agents";
+    }
+    return rows
       .map((a) => {
         const i = a.intro ?? {};
         const repo = i.repo ? ` · ${i.repo}${i.branch ? `@${i.branch}` : ""}` : "";
@@ -449,10 +478,13 @@ export default function ompMail(pi: ExtensionAPI) {
       .join("\n");
   }
 
-  // Re-register with current identity (session id may change on switch).
+  // Re-register with current identity (session id changes on /new; the daemon
+  // then moves our name from the previous id to the new one).
   function refreshIdentity(notify = false) {
     if (!ctxRef) return;
+    const prev = sessionId;
     try { sessionId = ctxRef.sessionManager.getSessionId(); } catch { return; }
+    if (prev && prev !== sessionId) inheritFrom = prev;
     title = pi.getSessionName?.() ?? (basename(ctxRef.cwd ?? "") || sessionId);
     if (connected) sendFrame(registerFrame());
     if (notify) ctxRef.ui.notify(`omp-mail: ${myAddr()}`, "info");
@@ -518,14 +550,19 @@ export default function ompMail(pi: ExtensionAPI) {
   pi.registerTool({
     name: "mail_agents",
     label: "Mail Agents",
-    description: "List omp sessions registered with the mail daemon: address (name or slug), session title, cwd, live/offline. Use the address as `to` for mail_send.",
-    parameters: z.object({}),
-    async execute() {
+    description:
+      "List omp sessions registered with the mail daemon: address (name or slug), session title, cwd, live/offline. Use the address as `to` for mail_send. " +
+      "Filter with `name` (address substring) to find who holds a name, or `live: true` for online sessions only.",
+    parameters: z.object({
+      name: z.string().optional().describe("Only sessions whose address (name or slug) contains this text, e.g. \"ford\""),
+      live: z.boolean().optional().describe("Only sessions live right now"),
+    }),
+    async execute(_id, params: { name?: string; live?: boolean }) {
       if (!connected) return { content: [{ type: "text", text: "Mail daemon not connected." }] };
       const res = await request({ type: "list" }, 2000);
       if (!res?.agents) return { content: [{ type: "text", text: "No response from daemon." }] };
       latestAgents = res.agents;
-      return { content: [{ type: "text", text: formatAgents() }] };
+      return { content: [{ type: "text", text: formatAgents({ live: !!params.live, query: (params.name ?? "").toLowerCase() }) }] };
     },
   });
 
@@ -536,7 +573,7 @@ export default function ompMail(pi: ExtensionAPI) {
       const notify = (text: string) => ctx.ui.notify(text, "info");
       const reportSend = (to: string, subject: string, r: { ok: boolean; note?: string }) =>
         notify(r.ok ? `→ ${to} · ${subject} · ${r.note ?? "delivered live"}` : `✗ ${to}: ${r.note}`);
-      if (!cmd) return notify(USAGE);
+      if (!cmd) return notify(HELP);
       if (!SUBCOMMANDS.includes(cmd)) {
         // implicit send: /mail <to> <subject> <body...>
         const [to, subject, ...bodyParts] = [cmd, ...rest];
@@ -556,7 +593,7 @@ export default function ompMail(pi: ExtensionAPI) {
           if (res?.type !== "ok") return notify(`name error: ${res?.message ?? "no response"}`);
           name = res.name ?? null;
           herdrFollow(name);
-          notify(name ? `name set: ${name}` : `name cleared · address ${myAddr()}`);
+          notify(name ? `name set: ${name}${res.takenFrom ? ` (taken over from offline ${res.takenFrom})` : ""}` : `name cleared · address ${myAddr()}`);
           break;
         }
         case "purpose": {
@@ -579,9 +616,31 @@ export default function ompMail(pi: ExtensionAPI) {
           if (!connected) return notify("daemon not connected");
           const res = await request({ type: "list" }, 2000);
           latestAgents = res?.agents ?? latestAgents;
-          notify(formatAgents(rest.includes("-v")));
+          const verbose = rest.includes("-v");
+          const live = rest.includes("--live");
+          const query = (rest.find((t) => !t.startsWith("-")) ?? "").toLowerCase();
+          notify(formatAgents({ verbose, live, query }));
           break;
         }
+        case "prune": {
+          if (!connected) return notify("daemon not connected");
+          const days = rest[0] === undefined ? 7 : Number(rest[0]);
+          if (!Number.isFinite(days) || days < 0) return notify("usage: /mail prune [days]  (default 7; 0 = every offline session)");
+          const res = await request({ type: "prune", days }, 10_000);
+          if (res?.type !== "ok") return notify(`prune error: ${res?.message ?? "no response"}`);
+          notify(`pruned ${res.removed} offline session(s) not seen for ${days}d · ${res.remaining} remaining`);
+          break;
+        }
+        case "forget": {
+          if (!rest[0]) return notify("usage: /mail forget <name|slug>");
+          if (!connected) return notify("daemon not connected");
+          const res = await request({ type: "forget", addr: rest[0] }, 5000);
+          notify(res?.type === "ok" ? `forgot offline session ${res.addr}` : `forget error: ${res?.message ?? "no response"}`);
+          break;
+        }
+        case "help":
+          notify(HELP);
+          break;
         case "send": {
           const [to, subject, ...bodyParts] = rest;
           if (!to || !subject) return notify("usage: /mail send <to> <subject> <body>");

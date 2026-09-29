@@ -60,6 +60,22 @@ test("inside Herdr: name set renames the pane, clear clears it", async () => {
   ext.shutdown();
 });
 
+test("/new keeps the mail name and leaves the Herdr pane name alone", async () => {
+  process.env.HERDR_ENV = "1";
+  process.env.HERDR_PANE_ID = "pane-11";
+  const ext = await boot({ sessionId: "hd-f-000001" });
+  assert.equal(await ext.run("name ford"), "name set: ford");
+  await waitFor(() => argv().length === 1);
+  // omp /new: same process, new session id, session_switch fires.
+  ext.ctx.sessionManager.getSessionId = () => "hd-f-000002";
+  await ext.handlers.get("session_switch")({}, ext.ctx);
+  await waitFor(async () => (await ext.run("whoami")).includes("id hd-f-000002"));
+  assert.match(await ext.run("whoami"), /^you are "ford" /);
+  await sleep(250);
+  assert.deepEqual(argv(), ["agent rename pane-11 ford"]);
+  ext.shutdown();
+});
+
 test("OMP_MAIL_HERDR=0 is a kill switch inside Herdr", async () => {
   process.env.HERDR_ENV = "1";
   process.env.HERDR_PANE_ID = "pane-8";

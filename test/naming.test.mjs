@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startDaemon, session } from "./helpers.mjs";
+import { startDaemon, session, waitFor } from "./helpers.mjs";
 
 let d;
 before(async () => { d = await startDaemon(); });
@@ -65,6 +65,58 @@ test("new registrations never receive a slug equal to an existing name", async (
   const b = await session(d.sock, { sessionId: "slg-b-000001", title: "Trillian" });
   assert.equal(b.ack.slug, "trillian-2");
   a.c.close(); b.c.close();
+});
+
+test("register with inheritFrom moves the name to the new session", async () => {
+  const { c } = await session(d.sock, { sessionId: "nm-i-000001", title: "i" });
+  assert.equal((await c.request({ type: "name", name: "ford" })).type, "ok");
+  // /new: same socket, new session id, previous id handed over.
+  const ack = await c.request({ type: "register", sessionId: "nm-i-000002", title: "i", cwd: "/tmp/demo-repo", pid: 1, inheritFrom: "nm-i-000001" });
+  assert.equal(ack.type, "ok");
+  assert.equal(ack.name, "ford");
+  const list = await c.request({ type: "list" });
+  assert.equal(list.agents.find((a) => a.sessionId === "nm-i-000001").name, null);
+  assert.equal(list.agents.find((a) => a.sessionId === "nm-i-000002").name, "ford");
+
+  const other = await session(d.sock, { sessionId: "nm-i-other01", title: "o" });
+  const r = await other.c.request({ type: "send", to: "ford", subject: "s", body: "b" });
+  assert.equal(r.type, "ok");
+  assert.equal(r.toId, "nm-i-000002");
+  c.close(); other.c.close();
+});
+
+test("inheritFrom never overwrites a target that already has a name", async () => {
+  const a = await session(d.sock, { sessionId: "nm-j-000001", title: "j" });
+  const b = await session(d.sock, { sessionId: "nm-j-000002", title: "j" });
+  assert.equal((await a.c.request({ type: "name", name: "ford" })).type, "ok");
+  assert.equal((await b.c.request({ type: "name", name: "arthur" })).type, "ok");
+  const ack = await b.c.request({ type: "register", sessionId: "nm-j-000002", title: "j", cwd: "/tmp/demo-repo", pid: 1, inheritFrom: "nm-j-000001" });
+  assert.equal(ack.name, "arthur");
+  const list = await b.c.request({ type: "list" });
+  assert.equal(list.agents.find((x) => x.sessionId === "nm-j-000001").name, "ford");
+  a.c.close(); b.c.close();
+});
+
+test("an offline session's name can be taken over; a live one still blocks", async () => {
+  const a = await session(d.sock, { sessionId: "tk-a-000001", title: "Tk A" });
+  assert.equal((await a.c.request({ type: "name", name: "marvin" })).type, "ok");
+  a.c.close();
+  const b = await session(d.sock, { sessionId: "tk-b-000001", title: "Tk B" });
+  await waitFor(async () => (await b.c.request({ type: "list" })).agents.find((x) => x.sessionId === "tk-a-000001").alive === false);
+
+  let r = await b.c.request({ type: "name", name: "marvin" });
+  assert.equal(r.type, "ok");
+  assert.equal(r.takenFrom, "tk-a");
+  const list = await b.c.request({ type: "list" });
+  const loser = list.agents.find((x) => x.sessionId === "tk-a-000001");
+  assert.equal(loser.name, null);
+  assert.equal(loser.slug, "tk-a");
+
+  const c = await session(d.sock, { sessionId: "tk-c-000001", title: "Tk C" });
+  r = await c.c.request({ type: "name", name: "marvin" });
+  assert.equal(r.type, "error");
+  assert.equal(r.message, "name taken by marvin");
+  b.c.close(); c.c.close();
 });
 
 test("send carries fromAddr (name over slug) and fromTitle; no session id in addr fields", async () => {

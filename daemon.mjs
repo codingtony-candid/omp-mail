@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // omp-mail daemon — singleton inter-session mailbox for omp.
 // Newline-delimited JSON over Unix socket ~/.omp/mail-daemon.sock
-// Frames: register | meta | name | intro | send | list | inbox | unregister
+// Frames: register(inheritFrom?) | meta | name | intro | send | list | inbox | unregister | prune | forget
 //         serve | connect | disconnect | peers | revoke | rotate   (federation)
 import { createServer, connect as netConnect } from "node:net";
 import {
@@ -124,6 +124,11 @@ const readMailbox = (id) => {
 const lastSeq = (id) => { const m = readMailbox(id); return m.length ? m[m.length - 1].seq : 0; };
 const appendMail = (id, msg) => appendFileSync(mailboxPath(id), JSON.stringify(msg) + "\n");
 const sendTo = (socket, obj) => { try { if (socket && !socket.destroyed) socket.write(JSON.stringify(obj) + "\n"); } catch {} };
+// Drop a session for good: registry row, mailbox, and the extension's cursor file.
+function removeSession(id) {
+  delete registry[id];
+  for (const p of [mailboxPath(id), join(MAIL_DIR, `${id}.cursor`)]) { try { unlinkSync(p); } catch {} }
+}
 
 // Append + live-push one message to each target mailbox. Shared by local
 // sends and mail arriving from a federated peer.
@@ -212,6 +217,14 @@ const server = createServer((socket) => {
           cursor: existing.cursor ?? 0,
           intro: existing.intro ?? {},
         };
+        // /new in the same omp process: the previous session hands its name over.
+        // Only when the new session has none — a resumed session keeps its own name.
+        const from = frame.inheritFrom;
+        if (isValidSessionId(from) && from !== id && registry[from]?.name && registry[id].name === null) {
+          registry[id].name = registry[from].name;
+          registry[from].name = null;
+          log(`inherit name ${registry[id].name} ${from} -> ${id}`);
+        }
         saveRegistry();
         log(`register ${id} addr=${addrOf(registry[id])} title=${JSON.stringify(title)} pid=${registry[id].pid}`);
         fed.rosterChanged();
@@ -255,21 +268,25 @@ const server = createServer((socket) => {
         const a = registry[sessionId];
         if (!a) return sendTo(socket, { type: "error", op: "name", message: "unknown session", reqId: frame.reqId });
         const want = frame.name == null || frame.name === "" ? null : String(frame.name);
+        let takenFrom = null;
         if (want !== null) {
           if (!NAME_RE.test(want)) {
             return sendTo(socket, { type: "error", op: "name", message: "name must match [a-z][a-z0-9_-]{0,31}", reqId: frame.reqId });
           }
           for (const [id, other] of Object.entries(registry)) {
-            if (id !== sessionId && (other.name === want || other.slug === want)) {
+            if (id === sessionId || (other.name !== want && other.slug !== want)) continue;
+            if (other.alive) {
               return sendTo(socket, { type: "error", op: "name", message: `name taken by ${addrOf(other)}`, reqId: frame.reqId });
             }
+            if (other.name === want) { other.name = null; takenFrom = other.slug; } // offline holder loses it; keeps its slug
+            // offline slug collision: leave the slug; name precedence in resolveTarget routes `want` to us
           }
         }
         a.name = want;
         saveRegistry();
-        log(`name ${sessionId} ${want === null ? "cleared" : `= ${want}`}`);
+        log(`name ${sessionId} ${want === null ? "cleared" : `= ${want}`}${takenFrom ? ` (taken from offline ${takenFrom})` : ""}`);
         fed.rosterChanged();
-        sendTo(socket, { type: "ok", op: "name", sessionId, name: want, reqId: frame.reqId });
+        sendTo(socket, { type: "ok", op: "name", sessionId, name: want, takenFrom, reqId: frame.reqId });
         break;
       }
       case "intro": {
@@ -345,6 +362,37 @@ const server = createServer((socket) => {
       case "inbox": {
         if (!sessionId) return sendTo(socket, { type: "error", op: "inbox", message: "not registered", reqId: frame.reqId });
         sendTo(socket, { type: "inbox", messages: readMailbox(sessionId).slice(-50), reqId: frame.reqId });
+        break;
+      }
+      case "prune": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "prune", message: "not registered", reqId: frame.reqId });
+        const days = frame.days === undefined ? 7 : Number(frame.days);
+        if (!Number.isFinite(days) || days < 0) return sendTo(socket, { type: "error", op: "prune", message: "days must be a number >= 0", reqId: frame.reqId });
+        const cutoff = Date.now() - days * 86_400_000;
+        const victims = Object.entries(registry)
+          .filter(([id, a]) => id !== sessionId && !a.alive && !clients.has(id) && (a.lastSeen ?? 0) <= cutoff)
+          .map(([id]) => id);
+        for (const id of victims) removeSession(id);
+        if (victims.length) { saveRegistry(); fed.rosterChanged(); }
+        log(`prune days=${days} removed=${victims.length}`);
+        sendTo(socket, { type: "ok", op: "prune", removed: victims.length, remaining: Object.keys(registry).length, reqId: frame.reqId });
+        break;
+      }
+      case "forget": {
+        if (!sessionId) return sendTo(socket, { type: "error", op: "forget", message: "not registered", reqId: frame.reqId });
+        const addr = typeof frame.addr === "string" ? frame.addr : "";
+        const targets = addr === "all" ? null : resolveTarget(addr, sessionId);
+        if (!targets || targets.length !== 1) return sendTo(socket, { type: "error", op: "forget", message: `unknown session: ${addr}`, reqId: frame.reqId });
+        const [id] = targets;
+        if (id === sessionId) return sendTo(socket, { type: "error", op: "forget", message: "cannot forget yourself", reqId: frame.reqId });
+        const a = registry[id];
+        if (a.alive || clients.has(id)) return sendTo(socket, { type: "error", op: "forget", message: `${addrOf(a)} is live — only offline sessions can be forgotten`, reqId: frame.reqId });
+        const forgotten = addrOf(a);
+        removeSession(id);
+        saveRegistry();
+        fed.rosterChanged();
+        log(`forget ${id} (${forgotten})`);
+        sendTo(socket, { type: "ok", op: "forget", sessionId: id, addr: forgotten, reqId: frame.reqId });
         break;
       }
       // --- federation management (any registered session may drive it) ---
